@@ -1,0 +1,22 @@
+[package]
+name = "tokentray"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rquickjs = { version = "0.14", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", default-features = false, features = ["std", "serde-with-arbitrary-precision"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+url = "2"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

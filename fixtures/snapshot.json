@@ -1,0 +1,135 @@
+{
+  "schema_version": 4,
+  "generated_at": 1735689660000,
+  "accounts": [
+    {
+      "id": "codex-local",
+      "sources": [
+        {
+          "id": "codex-rollout",
+          "kind": "local",
+          "adapter_version": 1,
+          "label": "Codex · 本机日志",
+          "host": null,
+          "scope": "unknown",
+          "health": "ok",
+          "fetching": false,
+          "message": "",
+          "fetched_at": 1735689660000,
+          "balances": [
+            {
+              "id": "5h",
+              "kind": "quota",
+              "measure": {
+                "type": "percent",
+                "pct": 78.0
+              },
+              "observed_at": 1735689600000,
+              "resets_at": 1735692180000,
+              "state": "ok",
+              "severity": "warn",
+              "confidence": "reported"
+            },
+            {
+              "id": "week",
+              "kind": "quota",
+              "measure": {
+                "type": "percent",
+                "pct": 41.0
+              },
+              "observed_at": 1735689600000,
+              "resets_at": 1735948800000,
+              "state": "ok",
+              "severity": "ok",
+              "confidence": "reported"
+            }
+          ],
+          "secret_label": null,
+          "login_url": null,
+          "login_domains": [],
+          "console_url": null
+        }
+      ]
+    },
+    {
+      "id": "openrouter",
+      "sources": [
+        {
+          "id": "credits",
+          "kind": "official",
+          "adapter_version": 1,
+          "label": "OpenRouter · 官方接口",
+          "host": "openrouter.ai",
+          "scope": "unknown",
+          "health": "ok",
+          "fetching": false,
+          "message": "",
+          "fetched_at": 1735689660000,
+          "balances": [
+            {
+              "id": "credit",
+              "kind": "credit",
+              "measure": {
+                "type": "money",
+                "amount": "42.18",
+                "currency": "USD"
+              },
+              "observed_at": 1735689660000,
+              "resets_at": null,
+              "state": "ok",
+              "severity": "ok",
+              "confidence": "derived"
+            }
+          ],
+          "secret_label": "Billing 只读密钥",
+          "login_url": null,
+          "login_domains": [],
+          "console_url": "https://openrouter.ai/activity"
+        }
+      ]
+    }
+  ],
+  "dashboard": {
+    "widgets": [
+      {
+        "account": "codex-local",
+        "source": "codex-rollout",
+        "balance": "5h",
+        "type": "number",
+        "title": "5 小时窗口",
+        "state": "ok",
+        "severity": "warn",
+        "primary": "已用 78%",
+        "secondary": "42 分钟后重置",
+        "freshness": "1 分钟前",
+        "a11y_summary": "Codex · 本机日志，5 小时窗口，已用 78%，42 分钟后重置，1 分钟前"
+      },
+      {
+        "account": "codex-local",
+        "source": "codex-rollout",
+        "balance": "week",
+        "type": "number",
+        "title": "周窗口",
+        "state": "ok",
+        "severity": "ok",
+        "primary": "已用 41%",
+        "secondary": "2 天 23 小时后重置",
+        "freshness": "1 分钟前",
+        "a11y_summary": "Codex · 本机日志，周窗口，已用 41%，2 天 23 小时后重置，1 分钟前"
+      },
+      {
+        "account": "openrouter",
+        "source": "credits",
+        "balance": "credit",
+        "type": "number",
+        "title": "可用余额",
+        "state": "ok",
+        "severity": "ok",
+        "primary": "$42.18",
+        "secondary": "",
+        "freshness": "刚刚",
+        "a11y_summary": "OpenRouter · 官方接口，可用余额，$42.18，刚刚"
+      }
+    ]
+  }
+}

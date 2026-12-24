@@ -1,0 +1,505 @@
+# TokenTray 设计计划 v2.3（工作名）
+
+托盘应用：点击展开，看各 LLM 平台的**订阅额度窗口**与**按量消耗**。Rust core + 原生 UI。
+**先做 macOS**（Swift），Windows 推后（架构已为其留好边界，见 §12）。
+
+调研核实日期：2026-12-24。来源标记：**[P]** 官方文档/仓库，**[S]** 二手来源，实现前需用真实账号复核。
+
+**v2 变更（相对 v1）**
+| 变化 | 原因 |
+|---|---|
+| 引入 tokio + reqwest（async, rustls, cookies） | 多账号 × 多源 × 定期 + 手动刷新，v1 的「4 线程 + ureq」不成立 |
+| 新增 **脚本层（QuickJS）**，v2.3 收窄职责 | 用户要求统一处理返回内容 + 自定义查询；高权限操作由 core 控制 |
+| 新增 **会话/cookie 认证** | 部分接口只能带网页 cookie/session 调用 |
+| 新增 **可定制 dashboard（widget）** | 用户要求饼图/柱图/纯数字、剩多少/用多少 |
+| 顺序改为 macOS 优先 | 用户要求 |
+| 采纳 v1 评审的阻断项 | core 校验脚本输出（范围断言），语义漂移不再靠「解析失败」识别 |
+| **v2.1**：逐条核对 `REVIEW.md` 后修订 | 校验加语义检查，放行合法超额（§6.1）；分级按凭证敏感度（§6.4）；`manual` 入契约（§5）；M0 含真实订阅窗口，去掉趋势线/预测/导出（§10）；补 Claude、Codex、Anthropic Analytics 的核实结果（§2） |
+| **v2.2**：修复审查 v2 时发现的问题 | 数据时间与读取时间分开，重置改存绝对时刻（§3、§5）；多步请求改为逐步，本地文件按字段读取（§6.1）；堵住重定向、响应头、URL 三处凭证泄漏（§6.2）；GLM、Kimi 不再标「官方」（§6.4）；Claude 窗口走 statusline 转发（§6.6） |
+| **v2.3**：无为 / 有为复审 | 账号按来源拆分，完整观测驱动快照（§5、§8）。按操作授权，复核窗口身份，限制求和。先打通两个内置源，后开放脚本（§6、§7、§10）。 |
+
+## 复审结论与验收
+
+| 问题 | 设计决定与回归场景 |
+|---|---|
+| 一个账号同时有个人订阅和组织账单，单一来源与状态会互相覆盖 | 来源拥有作用域和连接状态，数值拥有有效期。组织认证失败时个人窗口仍可见。 |
+| 仅存 measure 无法恢复来源与失效时间，缓存倒计时会失真 | 保留完整观测，重读、重启、唤醒均按绝对时刻重算。过期显示无数据，隐藏旧数值。 |
+| 同站点管理密钥可以执行查询以外的操作 | 凭证绑定方法、目标和用途。拒绝同域其他路径、重定向、未批准的字段，脚本拿不到原始日志或会话头。 |
+| 脚本可能选错窗口，统一回落阈值会误杀合法变化 | 交换窗口顺序应得到同一结果。缺失或重复窗口身份要有明确处理，回落只作特定源的诊断信号。 |
+| 同单位未必可加 | 禁止求和 5h 与周百分比、总额与明细。 |
+| 取消与销毁期间结果可能迟到 | 变更配置后丢弃旧结果，销毁后不得回调。 |
+
+---
+
+## 1. 目标与非目标
+
+**定位**：同类菜单栏工具已经不少（CodexBar、OpenUsage 等）。TokenTray 的不同在两点：每个数字都标明来源和可信度；不同平台的数字不混在一起比较。这两点必须在面板上直接看得见，否则用户没有理由换过来。
+
+**目标**
+1. 一眼看到「还剩多少、什么时候重置」。
+2. 每个数字可追到来源：哪个内置读取器或脚本、哪个主机、数据是什么时候的、是不是官方接口。
+3. 订阅与按量都覆盖，语义不混。
+4. **用户能自己加数据源**（写一个脚本），不用等发版。
+5. **面板可定制**：数字 / 环形图 / 条形图，显示「用多少」或「剩多少」。
+
+**非目标**
+- 不做网关/代理，不拦截请求，不代发推理请求。
+- 不做团队账单系统。
+- **不做跨账号合计**（不同来源量纲不可加，见 §2.3）。
+- 不做 Linux、移动端。
+- 不从浏览器数据库里偷 cookie（见 §6.3）。
+- 不做远程脚本市场、不自动下载脚本。
+
+---
+
+## 2. 事实基础
+
+### 2.1 订阅额度（plan）
+
+| 平台 | 窗口 | 读取方式 | 证据 |
+|---|---|---|---|
+| Claude Pro/Max | 5h 滚动 + 周（+模型级周限） | ① Claude Code statusline stdin 的 `rate_limits`：仅订阅用户、会话首次响应后才有，`used_percentage` 为 0–100，`resets_at` 为 epoch 秒。会话 JSONL 里**没有**额度字段。接入见 §6.6 ② `api.anthropic.com/api/oauth/usage`（未文档化）③ 手动 | ① [P] ② [S] |
+| ChatGPT Plus/Pro（Codex） | 5h + 周，**以 `window_minutes` 为准** | ① [Codex App Server](https://developers.openai.com/codex/app-server/) 的 `account/rateLimits/read` 与 `account/rateLimits/updated`，按 `limitId` 和 `windowDurationMins` 区分。② `~/.codex/sessions/**/rollout-*.jsonl` 中含额度的 token_count 事件。本机 2026-12-14 起 `primary` 由 300 分钟变为 10080 分钟、`secondary` 变空，字段结构未变 ③ `chatgpt.com/backend-api/wham/usage`（内部） | ① [P] 客户端协议 ② 本机实测 ③ [S] |
+| GLM Coding Plan | 5h/周/月 | `GET {host}/api/monitor/usage/quota/limit`，`Authorization` 直接放 key（不带 Bearer）。窗口按 `limits[]` 里的 `type` + `unit` + `number` 认；`percentage` 是已用 0–100，`nextResetTime` 是 epoch 毫秒 | [官方插件](https://github.com/zai-org/zai-coding-plugins)在用，接口文档未收录；[ZCode 窗口匹配规则](https://github.com/zai-org/zcode/blob/main/docs/coding-plan-quota-remaining-api.md)；`nextResetTime` [S] |
+| Kimi Code | 5h/周 | `GET https://api.kimi.com/coding/v1/usages`。返回结构有两种说法，其中一种的 `usedRatio` 是 **0–1** | [S]，官方 CLI 在用，接口文档未收录 |
+| MiniMax Token Plan（M Plan） | 5h/周 | `GET https://api.minimax.cn/backend/account/token_plan/remains_percent`，Bearer 订阅 Key（与按量 key 不通用）。返回**已用**百分比，是 `"8%"` 这样的字符串；`end_time` 为 epoch 毫秒。旧路径 `coding_plan/remains` 不再使用 | [P] |
+| 火山方舟 Coding Plan | 5h/周/月 | 控制面 OpenAPI `GetCodingPlanUsage`（AK/SK V4 签名）；控制台接口另需 CSRF + 登录态 | [S] |
+| 阿里百炼 Coding Plan | 5h/周/月（按调用次数） | `bl usage coding-plan --output json` 或 OpenAPI | [P] |
+| GitHub Copilot 个人 | — | 无官方个人用量接口；`api.github.com/copilot_internal/user` 为内部接口 | [S] |
+| Cursor | — | 只有逆向 cookie 接口（`cursor.com/api/usage-summary`，`WorkosCursorSessionToken`） | [S] |
+
+### 2.2 按量付费
+
+| 平台 | 给什么 | 读取方式 | 证据 |
+|---|---|---|---|
+| Anthropic API | 组织级用量 + 成本 | Usage and Cost Analytics API（beta，须带 `anthropic-beta` 头）：`/v1/organizations/analytics/usage`、`/analytics/cost`。Console 组织用 Admin key 或 `org:admin` OAuth，Enterprise 用 `read:analytics` key；**个人 Console 账号建不了 Admin key**。旧 `usage_report` 已标 **[Legacy]** | [P] |
+| OpenAI API | 组织级用量 + 成本 | `/v1/organization/usage/completions`、`/v1/organization/costs`，必须 Admin key | [P] |
+| OpenRouter | 总额度/总消耗 | `GET /api/v1/credits`（[细粒度管理密钥](https://openrouter.ai/docs/guides/overview/auth/fine-grained-management-keys)，仅 Billing → Read Only） | [P] |
+| DeepSeek | 余额，无用量 | `GET /user/balance` | [P] |
+| Moonshot / SiliconFlow | 余额 | `/v1/users/me/balance`、`/v1/user/info`。返回里没有币种，国内站按人民币、国际站按美元 [S] | [P] |
+
+### 2.3 三条硬约束
+
+1. **按实际读取通道分级**。官方客户端协议、本机历史日志、公开 HTTP 接口和内部接口分别标注。Codex 的客户端能力需要单独验证安装、登录和版本条件。
+2. **用量接口是组织级的**（Anthropic/OpenAI），个人看到的可能是全团队数字，必须标作用域。
+3. **订阅百分比是黑盒**：78% 对应多少 token 未知，跨平台的 5h 窗口不同量纲。**禁止跨账号合计、跨账号排序。**「剩多少」在只有百分比的平台上只能给百分比，给不出 token 数。
+
+---
+
+## 3. 核心不变量
+
+1. **UI 是不可变快照的纯函数**。core 产出 `Snapshot`（含已解析好的 widget 视图），shell 只画。
+2. **每个数字自带出处**：`source.kind` + 内置读取器版本或脚本 id/哈希 + `fetched_at`（读取时间）+ `observed_at`（数据产生时间）。无出处的数字不上屏。
+3. **不同量纲不相加**：默认禁止求和，仅开放 §7.3 允许的金额分组。
+4. **陈旧必须可见**：按 `observed_at` 判断，不看 `fetched_at`，因为刚读到的日志里可能是三天前的数据。超过 `stale_after_ms`（默认 2 倍周期）→ 降级显示，绝不把旧值当现值。
+5. **脚本提议，core 校验**：脚本输出的数值必须过 schema + 范围断言，越界按 `schema_changed` 停止显示该 balance。解析成功 ≠ 语义正确，范围正确也 ≠ 语义正确，所以另有语义检查（§6.1）。
+6. **密钥与 cookie 永不落 core 的磁盘**，只在发请求时由 shell 从钥匙串取回。
+7. **能力最小化**：脚本只能访问它声明过、且用户授权过的操作、字段和密钥；core 强制执行。
+
+---
+
+## 4. 架构
+
+```
+┌────────────────────────── core (Rust) ────────────────────────────────┐
+│  model      Snapshot / AccountView / BalanceView / WidgetView          │
+│  script     QuickJS：request() → core 执行 → parse() → 校验         │
+│  policy     能力执行器：操作白名单、字段白名单、密钥注入、超时、退避   │
+│  session    每账号 cookie jar（Keychain 持久化）+ 过期检测              │
+│  runtime    tokio：每 (账号,源) 一个任务；信号量限流；手动刷新合并       │
+│  store      最近有效观测 + 前一条观测                            │
+│  widget     读配置 → 解析成 WidgetView（图表类型、降级、severity 都在这） │
+│  ffi        C ABI：new / snapshot_json / subscribe / command_json / free│
+└───────────────▲────────────────────────────────────▲──────────────────┘
+                │ JSON + schema_version             │
+┌───────────────┴───────────────┐   ┌────────────────┴──────────────────┐
+│ macOS shell (Swift)  ← 先做    │   │ Windows shell（C++，推后）        │
+│ NSStatusItem + NSPopover       │   │ Win32 托盘 + WinUI 3 面板         │
+│ SwiftUI 视图 + 图表            │   │ 同一份 fixture，同一份 WidgetView  │
+│ Keychain / WKWebView 登录      │   │ Credential Manager                │
+└───────────────────────────────┘   └───────────────────────────────────┘
+```
+
+### 4.1 运行时与并发（tokio）
+
+- 一个 tokio 多线程运行时，core 启动时在后台线程拉起；shell 主线程永不阻塞。
+- **每个 (账号, 源) 一个任务**：`tokio::time::interval` + 每源周期 + 抖动。
+- **手动刷新合并**：每个来源一把 `tokio::sync::Mutex`，手动刷新 `try_lock` 失败即返回「已在刷新」，不重复发请求。
+- **限流**：全局 `Semaphore(8)`；每 host 额外 `Semaphore(2)`，避免把一家打爆。
+- **取消**：配置变更 → 取消该来源任务并递增 generation；只有仍匹配的结果可以提交，防止迟到结果覆盖新配置。
+- **快照发布**：观测更新后发通知，shell 读取时由 core 生成新快照（core 线程 → shell 跳主线程）。
+- **没有新数据也要重新生成**：倒计时、陈旧、窗口过期都随时间变化。shell 定时及打开面板、唤醒时重新读取快照，无需发请求；重置边界及时更新。
+- **QuickJS**：先在阻塞工作线程隔离运行，测到排队瓶颈再引入池。
+- **睡眠唤醒**：收到 `NSWorkspace.didWakeNotification` 后先按当前时间读快照，再重排刷新任务。
+
+### 4.2 边界
+
+6 个 C 函数（`tm_engine_new` / `tm_snapshot_json` / `tm_subscribe` / `tm_command_json` / `tm_string_free` / `tm_engine_free`），命令和快照使用 JSON。单次查询的密钥单独借用 C 字符串，不进命令 JSON，core 在函数返回前复制本次请求所需内容。契约见 [快照 Schema](snapshot.schema.json) 和 [示例快照](fixtures/snapshot.json)；两个 shell 的 UI 测试直接吃 fixture，不必编译 Rust。命令入口同样带 `schema_version`：与 core 不一致时不执行，返回 `version_mismatch` 和双方版本号，shell 必须把错误显示出来，不能静默忽略（v1 评审项）。
+
+引擎指针由 shell 独占。快照与命令响应由 core 分配，调用方复制后各调一次 `tm_string_free`。订阅仅发送无参数通知，回调不得等待主线程或重入销毁。shell 在主线程串行调用，销毁先停止入口、等待在途回调退出，返回后不再回调。已排到主线程的通知须检查引擎仍存在。Keychain 在 shell 后台队列访问，结果按来源和 generation 提交。
+
+---
+
+## 5. 数据模型（契约 v3）
+
+账号包含多个来源，每个来源有独立 `scope`、`health` 和 `fetched_at`。每个 balance 独立保存 `observed_at`、可选 `resets_at` 和有效状态。Widget 的 `account`、`source`、`balance` 共同指向一条观测。组合图保留全部输入引用。无值时仍展示错误或无数据原因。
+
+完整 M0 示例见 [快照 fixture](fixtures/snapshot.json)。同一份 fixture 用于 Rust 输出比对与 Swift 解码。v2 没有已发布客户端或持久数据，版本不符直接报错，不猜测缺失来源。
+
+- `measure` 是**互斥枚举**：`Ratio{used,limit,unit}` / `Percent{pct}` / `Money{amount,currency}` / `Unknown`。不再有冗余的 `used_pct`。
+- 订阅/按量是 `balance.kind`（`quota` / `spend` / `credit`），**不是账号属性**——一个 Anthropic 账号可以同时有 Max 订阅和 API 余额。
+- 手动条目用独立 `health: manual`，不套用陈旧逻辑，另加老化规则（>30 天提示确认）。
+- `source.endpoint` 不进快照，保留类型、读取器版本与主机。诊断只记录预先定义的操作名与状态码（§6.2）。
+- **两个时间分开**：`fetched_at` 是读取时间，`observed_at` 是数据产生时间。面板上的「2 分钟前」指后者。
+- **`resets_at` 存绝对时刻**：相对值离开读取时刻就没有意义。Codex、Claude、GLM、MiniMax 给的都是绝对时刻，本机 84 个 5h 窗口里同一窗口的重置时刻最多相差 85 秒。倒计时文字由 core 生成快照时现算。
+
+---
+
+## 6. 数据源与权限
+
+内置读取器负责敏感 I/O、专有协议和原始窗口身份验证。脚本负责声明查询、处理授权后的响应，不能直接执行文件、网络、登录或签名操作。自定义脚本统一显示「用户定义」，不得靠自行声明获得官方徽章或 B 级文件权限。
+
+### 6.1 脚本契约
+
+```js
+// ~/.config/tokentrays/scripts/glm-coding-plan.js
+export const meta = {
+  id: "glm-coding-plan", name: "GLM Coding Plan", version: 3,
+  kind: "internal",                    // official | local | internal | manual（§6.4）
+  operations: [{ origin: "https://open.bigmodel.cn", method: "GET",
+                 path: "/api/monitor/usage/quota/limit", secret: "api_key" }],
+  paths: [],                           // 能力声明：允许读的本地文件，只取哪些行和字段
+  secrets: [{ id: "api_key", label: "API Key", kind: "api_key" }],
+  cadence_ms: 90_000,
+  stale_after_ms: 180_000,             // 可省略，默认 2 倍周期
+  console_url: "https://open.bigmodel.cn/console/usage"
+};
+
+export function request(ctx) {          // 阶段一：描述请求，core 执行
+  return { method: "GET",
+           url: "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+           headers: { Authorization: "{{secrets.api_key}}" } };   // 占位符由 core 替换
+}
+
+export function parse([res], ctx) {     // 阶段二：只处理响应
+  const matches = JSON.parse(res.body).data.limits   // 按字段认窗口，不按位置
+    .filter(l => l.type === "TOKENS_LIMIT" && l.unit === 3 && l.number === 5);
+  if (matches.length !== 1) throw new Error("5 小时窗口缺失或重复");
+  const [w] = matches;
+  return { balances: [{
+    id: "5h", kind: "quota", label: "5 小时窗口", window: "rolling_5h",
+    identity: { type: w.type, unit: w.unit, number: w.number },
+    measure: { type: "percent", pct: w.percentage },
+    observed_at: ctx.now,               // 接口实时返回，数据时间就是收到响应的时刻
+    resets_at: w.nextResetTime }] };
+}
+```
+
+- **两阶段，脚本不做 I/O**：`request()` 返回请求描述，`parse()` 只拿响应。密钥、cookie、TLS、超时、重试、白名单全在 core 的策略层，core 注入的凭证不进 JS 堆。平台在响应体里返回的短期 token（如 CSRF）脚本看得到，但只能用于该来源获准的下一步操作。
+- **多步请求**：后一步要用前一步的结果时（先取 CSRF 再调接口），脚本另外导出 `next(responses, ctx)`。core 每收到一个响应就调用一次：返回请求就继续，返回 `null` 就进入 `parse()`。最多 5 步，超过按 `script_error`。`next()` 和 `parse()` 的第一个参数都是响应数组 `[{status, headers, body}]`，单步脚本就是只有一项的数组。
+- **本地文件源**：`request()` 返回 `{ type: "file", glob }`，`glob` 必须在 `meta.paths` 里声明过。声明里同时写明只取哪些行和字段，core 逐行筛选后才交给脚本，日志里的对话内容不进 JS。内置读取器对路径、事件和字段设硬上限，脚本只能收窄。拒绝符号链接和越界路径。
+
+  ```js
+  paths: [{ glob: "~/.codex/sessions/**/rollout-*.jsonl",
+            where: { "/payload/type": "token_count" },     // 只要这类事件
+            pick: ["/timestamp", "/payload/rate_limits"],  // 只要这些字段；没写 pick 就拒绝
+            last: 20 }]                                    // 从最新的文件往回找，凑够 20 条为止
+  ```
+
+  `res.body` 是筛选后的 JSONL，每行形如 `{"/timestamp": …, "/payload/rate_limits": …}`。`last` 不要写 1：最新一条可能不带窗口（本机 1.1 万条里有 2 条）。
+- **无时钟**：`ctx.now` 注入，`parse()` 里是收到响应的时刻；沙箱里 `Date.now()` 被固定为 `ctx.now`，保证可复现。
+- **脚本给出数据时间，core 对照事件或响应时间复核**：每个 balance 必须带 `observed_at`。接口实时返回的用 `ctx.now`；文件来源取事件自带的时间戳，不能用 `ctx.now`。平台只给剩余时长的，用 `ctx.now + 剩余毫秒` 换算成 `resets_at`。
+- **陈旧阈值由脚本声明**：`stale_after_ms` 默认 2 倍周期。日志这类只在用户使用时才更新的来源要自己写大一些（Codex 取 1 小时），否则停用一分钟就会全部标陈旧。
+- **core 校验脚本输出**（v1 评审的阻断项），依次过三层：
+  - schema：字段类型、id 唯一且稳定、`label ≤ 40` 字、每账号 ≤ 12 个 balance；
+  - 范围：数值有限、`pct ≥ 0`、`resets_at − observed_at ≤ 窗口上限`、`observed_at` 最多比当前时间晚 5 分钟（容许时钟误差）、花费非负；
+  - 语义由 core 对照原始响应的窗口身份和数值复核，不能只相信脚本返回的标签。Codex 先区分额度组，再按时长识别窗口。GLM 按 `type/unit/number` 匹配。单个值有误时隐藏该值；窗口身份冲突或结构无法解析时整个来源标 `schema_changed`，保留其他有效来源。
+  - 本机 Codex 约 1.9 万对相邻采样中同窗口最大回落 9 个百分点。超过 10 个百分点只作该来源的诊断信号；返还额度、套餐变化也会使比例下降，不据此停显。
+- **三种值合法，不算越界**：超额（`pct > 100` 或 `used > limit`，如 Claude 的 `spend_limit`）按 `exhausted` 显示；余额为负（如 OpenRouter 欠费）照常显示；`resets_at` 已过表示窗口已重置，旧值作废，显示「无数据」。
+- **查不出来的情况**：首次取数时语义就已经变了，或用量很低时换量纲（5% → 0.05）。靠 fixture 和接入时对照控制台兜底。
+
+### 6.2 沙箱与能力
+
+- **QuickJS**（`rquickjs` 0.15，MSRV 1.87，MIT [P]）：`Runtime` 单线程带锁，`loader` 可自定义模块解析（用来**禁掉远程 import**），`futures` 提供异步变体 [P]。
+- 关闭：`fetch`、文件系统、定时器、`os`/`std` 原生模块、动态库模块（`dyn-load` 不启用）。只暴露 `JSON`、`Math`、`String`、`RegExp`、以及 `ctx`。
+- 限制：内存上限（`set_memory_limit`；启用 `rust-alloc` 或 `allocator` 特性时它不起作用，所以两个都不启用）、栈上限（`set_max_stack_size`）、**墙钟 200ms**（`set_interrupt_handler` 到期中断）、输入体积上限 2MB。
+  - 大文件（rollout JSONL 几十 MB）不能整份丢给 JS：core 按 `meta.paths` 的声明流式筛选，只交出选中的字段（§6.1）。
+- **能力授权**：首次运行前展示操作、字段和凭证引用。授权绑定脚本哈希、账号与来源、规范化 HTTPS origin（含端口）、方法、精确路径、允许的参数与注入位置、凭证引用、本地文件与字段。任何扩大或代码变更均重新授权。每一步都与 core 允许的操作及用户授权取交集。
+- **最小权限**：OpenRouter 仅能发送 `GET https://openrouter.ai/api/v1/credits`，凭证仅注入 Authorization。禁用自动重定向；后续确有需要才对每一跳重新授权。禁止同域改路径、改方法、跨目标复用密钥。
+- **脚本来源**：随 app 分发的内置脚本（只读）+ 用户目录脚本。**不远程下载、不自动更新**。改内置脚本 = 复制到用户目录另存。
+- **防泄漏**：
+  - 占位符只能用在请求头和请求体，出现在 URL 里就拒绝执行。诊断只记操作名与状态码。
+  - 响应头默认不交给脚本，只允许明确批准的字段，永不返回 `Set-Cookie`。CSRF 值放在 cookie 里的平台，用 `{{cookies.<名>}}` 占位符让 core 填。
+  - 脚本抛错、超时、输出里都不允许出现密钥/cookie；错误信息经 core 清洗后再进日志与 UI。
+
+### 6.3 会话 / cookie 认证
+
+三种获取方式：
+
+| 方式 | 说明 | 评价 |
+|---|---|---|
+| **内嵌登录（推荐）** | shell 开 `WKWebView` 到脚本声明的 `meta.login.url`，用户正常登录（含 2FA），shell 监听 `WKHTTPCookieStore`，只收集声明域名的 cookie 交给 core | 不碰其他应用的数据库；用户看到真实登录页 |
+| **手动粘贴** | 用户粘贴 cookie 串或 token | 兜底；已有凭证的人最快 |
+| 从浏览器导入 | 读 Chrome/Safari cookie 库 | **不做**：要访问「Chrome Safe Storage」钥匙串条目，弹窗形同钓鱼，且各浏览器加密格式易变 |
+
+core 侧：
+- **每账号独立 cookie jar**（reqwest `cookies` 特性 / `cookie_store` [P]），整体作为一个 blob 存 Keychain；`Set-Cookie` 就地更新。
+- cookie 只发给该来源获准的操作；账号之间 jar 不共享。
+- **401/403 → `session_expired`**（与 `auth_required` 区分），UI 给「重新登录」按钮 → shell 重开登录窗。
+- 登录窗规则：显示当前 URL；不注入 JS、不读页面内容、不捕获密码；只收声明域名的 cookie；每个账号独立 `WKWebsiteDataStore`（避免会话串号）。
+
+**这是本产品持有的最高价值凭证**（等于用户账号的活会话），获取路径比存储更关键——所以不做浏览器导入，登录必须由用户亲眼完成。
+
+### 6.4 分级与首批脚本
+
+| 级别 | 含义 | 默认 | 首批 |
+|---|---|---|---|
+| A `official` | 官方文档接口 + 用户 key | 开 | OpenRouter、DeepSeek、Anthropic Analytics、OpenAI Admin、MiniMax、SiliconFlow |
+| B `local` | 只读本机日志里的**用量字段**，不碰任何凭证文件 | 开 | Codex rollout、Claude Code JSONL、Claude statusline 转发（须主动开启，§6.6） |
+| C `internal` | 未文档化接口，**或**要读会话 / OAuth token（文件或钥匙串，不论是否出网） | **关，逐源授权** | GLM、Kimi（只用用户自己填的 key）、Claude oauth usage、ChatGPT wham、Copilot internal |
+| D `manual` | 用户手填 | 开 | Copilot、Cursor、Gemini 订阅 |
+
+**注意分级轴是「凭证敏感度 × 出网目标」，不是「走不走网络」**（v1 评审项）：读 `~/.codex/auth.json` 这种含会话 token 的文件按 C 级对待。Codex rollout、Claude JSONL 里混有完整对话，靠 `pick` 只取用量字段才算 B 级（§6.1）。
+
+**读其他应用的钥匙串条目**（如 Claude Code 在 macOS 上的登录凭证）会触发系统弹窗，看起来和恶意软件的弹窗一样。处置：只在用户启用对应的 C 级源时才读；弹窗之前先用自己的界面说明要读哪一条、用来做什么；用户拒绝后该源标 `auth_required`，改提供手动录入，不自动重试。
+
+**新增脚本的准入清单**：`meta` 完整、fixture 测试通过、沙箱测试通过、能力声明最小化、`console_url`、rate-limit 行为、作用域标注、窗口类型与金额单位取自哪个字段。
+
+### 6.5 脚本开发体验
+
+```
+tokentrays script test glm.js --fixture fixtures/glm.json   # 离线：跑 request+parse+校验
+tokentrays script test glm.js --live                         # 真打一次，输出归一化结果
+tokentrays script lint glm.js                                # 能力声明、沙箱禁用项检查
+```
+
+没有这个反馈闭环，「支持自定义查询」就是一句空话。
+
+### 6.6 Claude 订阅窗口：statusline 转发
+
+Claude Code 只把 `rate_limits` 传给用户配置的 statusline 命令，会话日志里没有。要拿到它，就得让 `tokentrays statusline` 成为那个命令：
+
+- **用户主动开启**。先展示将对 Claude Code 的 `settings.json` 做的改动，确认后才写入，并备份原来的 `statusLine`；关闭时还原。
+- **先落盘，再转发**。命令从 stdin 读 JSON，只保存 `rate_limits` 和时间，然后用同样的输入运行用户原来的 statusline 命令，原样输出。顺序不能反：新的更新到来时，Claude Code 会取消还在运行的脚本。
+- **每个会话写自己的文件**：`~/.config/tokentrays/state/claude-statusline/<session_id>.jsonl`，不用加锁，7 天后清理。
+- **`observed_at` 只在 `rate_limits` 内容变化时更新**。切换权限模式、定时刷新也会触发 statusline，那时传来的是旧额度。
+- **拿不到就显示「无数据」**：用户近期没跑 Claude Code、工作区未受信任，或组织的托管设置禁用了自定义 statusline。
+- 用 `CLAUDE_CONFIG_DIR` 区分的多个账号，要分别开启。
+
+---
+
+## 7. 可定制 dashboard
+
+### 7.1 配置
+
+```toml
+# ~/.config/tokentrays/config.toml
+[dashboard]
+columns = 2
+
+[[widget]]
+id = "w1"
+type = "donut"                 # number | donut | bar
+title = "Claude · 5 小时"
+account = "acct_01"
+source = "claude-statusline"
+balance = "b_5h"
+show = "used"                  # used | remaining
+
+[[widget]]
+id = "w2"
+type = "bar"
+title = "本月花费（按模型）"
+account = "acct_02"
+source = "analytics"
+group_by = "model"
+
+[[widget]]
+id = "w3"
+type = "number"
+account = "acct_02"
+source = "credits"
+balance = "b_credit"
+show = "remaining"
+```
+
+### 7.2 三种部件（v1）
+
+| 类型 | 适用 | 规则 |
+|---|---|---|
+| `number` | 单个最关键的值 | 大数字 + 单位 + 副标题（重置倒计时 / 来源）；等宽数字，避免刷新抖动 |
+| `donut` | **构成**：一个窗口的已用/剩余，或按模型的花费占比 | **≤5 类，超过自动降级为 `bar`**；必须直接标注百分比；提供列表等价（无障碍）；不靠颜色区分 |
+| `bar` | **比较**：同账号多个窗口（5h/周/月），或按模型排行 | 直接标注数值；不画坐标轴（340pt 放不下）；按值排序 |
+
+**对饼图的一点保留意见**：单个额度窗口的「已用 vs 剩余」只有两段，条形/数字表达得更准；环形图真正有价值的是**构成**（按模型/按来源的花费占比）。默认模板里单个窗口用 `number` 或 `bar`，`donut` 留给构成类数据。依据：ui-ux-pro-max 的 chart 规则——饼/环 ≤5 类、精确值优先时不用饼图、无障碍风险高（需标签 + 表格兜底）。
+
+**`show = used | remaining` 是显示选项，不是数据源**：对只给百分比的平台（Claude/Codex/GLM/Kimi），「剩多少」只能是百分比，给不出 token 数——UI 不允许编造绝对值。
+
+### 7.3 约束（把不变量落到配置上）
+
+- 只允许加总同账号、同来源、同作用域、同币种、同统计周期、由来源明确标为互斥明细的金额。总额与明细、窗口百分比只可并列展示。违规配置 → 配置校验失败，面板显示「配置有误」并指出是哪一条，不静默忽略。
+- 引用不存在的 balance / 已删账号 → widget `state: misconfigured`，不显示 0。
+- 部件数量上限 8（340pt 面板的可读上限）。
+- **解析在 core**：`WidgetView` 由 core 生成（含降级判定、severity、a11y 摘要、格式化所需结构），shell 只负责画。两个 shell 不重复实现「超过 5 类降级成条形」这类规则（v1 评审项）。
+
+### 7.4 编辑体验
+
+- 面板右上角「编辑」→ 编辑模式：拖拽排序、点部件换类型/数据源/used-remaining、增删。
+- 设置窗口里同一份配置，可视化编辑与手改 TOML 等价。
+- 编辑模式下的可点区域 ≥44×44pt；只读态不要求。
+
+---
+
+## 8. 刷新、存储、凭证
+
+- **周期**：额度窗口 90s；余额 5min；组织级用量/成本 15min；本地文件 30s（先比 mtime）。
+- **Anthropic Analytics 例外**：官方数据通常延迟 4 小时内、最长 24 小时，周期放宽到 1h，`observed_at` 取响应里的 `data_refreshed_at`，`stale_after_ms` 设为 24 小时。金额是**以美分计的字符串**；默认每页只有 20 行，取 `limit=1000`，仍有 `has_more` 就报错，不显示不完整的合计。
+- **退避**：`Retry-After` 优先，否则指数退避 + 抖动，单源上限 30min。参考事实：社区轮询 Claude 未文档化接口出现过连续 111 次 429 [S]。
+- **存储**：M0 只驻留内存，启动重读。需要离线恢复时，SQLite 以 `(account_id, source_id, balance_id, observed_at)` 去重，保留最近有效观测及前一条。写入完整来源身份、版本、作用域、读取与观测时间、窗口身份、重置时间、measure、可信度和校验结果。失效标记与更新同事务保存，重启时校验配置和来源版本并重算状态，不复用缓存文案。暂不做 90 天历史和降采样。
+- **凭证**：M0 仅按次查询，密钥用完即弃，不保存。M1 引入 Keychain（macOS）。core 通过 `secret_get(ref)` / `secret_set(ref, value)` / `session_set` 回调在请求时取回，用完即弃。配置、SQLite、日志、快照里都没有凭证。
+- **Admin key 权限过大**：接入文案要求最小权限；UI 标「组织级」。是否有只读变体需核实（见 §13）。
+
+---
+
+## 9. UI（macOS）
+
+设计依据：`ui-ux-pro-max`。检索结果与取舍：
+- `--design-system` 两次返回的都是**落地页 pattern**，不适用于托盘工具 → **弃用**。
+- 采用并核实：style `data-dense-dashboard`、color `Developer Tool / IDE` 调色板、chart 规则（单一 KPI 对目标值 → bullet/条形；饼/环 ≤5 类且需标签与表格兜底）、ux 的 focus-states / 对比度 / reduced-motion、stack `swiftui`（`List` 而非 `ScrollView+VStack`；`@State` 只放视图本地值）。
+- 密度档 `--density 8`，动效档 `--motion 3`。
+
+### 9.1 令牌
+
+| 令牌 | 深色 | 浅色 | 用途 |
+|---|---|---|---|
+| surface | #0F172A | #F8FAFC | 面板底 |
+| card | #1B2336 | #FFFFFF | 部件卡片 |
+| text | #F8FAFC | #0F172A | 主文本（≥4.5:1） |
+| muted | #94A3B8 | #475569 | 次要 / 陈旧 |
+| border | #475569 | #CBD5E1 | 分隔（两套主题都要可见） |
+| ok / warn / critical | #22C55E / #F59E0B / #EF4444 | #15803D / #B45309 / #B91C1C | 状态 |
+
+间距 4/8，圆角 8。文本 SF Pro，**数字 SF Mono（tabular）**。
+
+### 9.2 托盘图标
+
+- Template image（单色，随系统外观反色）。**四种形状**区分状态：空环 / 半环（≥70%）/ 满环+感叹（≥90% 或耗尽）/ 虚线环（错误或无数据）。
+- 显示哪个数字：**用户钉住的那一个**部件（默认第一个）。不自动挑「最紧张的」——跨平台百分比不可比。
+- 可选紧凑文字（「78%」），默认关。
+
+### 9.3 面板（宽 340pt，高 ≤ 420pt，滚动）
+
+```
+┌──────────────────────────────────────────┐
+│ Claude · Max      个人 · 本地日志 · 2 分钟前 │
+│  ┌────────┐   5 小时窗口                    │
+│  │  ◔ 78% │   已用 78% · 约 42 分钟后重置     │
+│  └────────┘   周 41% · 约 3 天后重置         │
+├──────────────────────────────────────────┤
+│ OpenAI · API                官方 · 12 分钟前 │
+│  本月花费  ▓▓▓▓▓░░░░░░░  $42.18 / $120      │
+├──────────────────────────────────────────┤
+│ ⚠ Copilot · 无可用数据源        [手动设置]  │
+├──────────────────────────────────────────┤
+│  刷新 (R)      编辑      设置 (⌘,)   退出    │
+└──────────────────────────────────────────┘
+```
+
+- 每个数值都有文字，不靠颜色；≥70% 额外加「即将耗尽」。
+- 进度/扇区动画只用 transform/opacity，150–200ms；系统开启「减少动态效果」时关闭。
+- 来源徽章：`官方` / `本地日志` / `手动` / `非官方接口`（描边+图标，不只靠颜色）。手动条目用虚线进度条。
+- 「N 分钟前」按 `observed_at` 算，不是读取时间；三天没用 Codex，就显示「3 天前」。
+- 状态按钮：auth_required → 「连接」；session_expired → 「重新登录」；network_error → 「重试」+ 上次值变淡；schema_changed → 「接口已变更，已停止更新」+ 反馈入口；script_error → 「脚本出错」+ 详情。
+- 键盘：↑↓ 移动部件，Enter 打开控制台，R 刷新，E 编辑，Esc 关闭；Tab 顺序与视觉一致；焦点环 2–4px。
+- 无障碍：每个部件有 `a11y_summary`（如「5 小时窗口已用 78%，约 42 分钟后重置」）；图表提供列表等价；VoiceOver 阅读顺序与视觉一致；支持 Dynamic Type（面板宽固定，内容滚动，不截断）。
+
+### 9.4 设置窗口
+
+账号列表 → 添加账号向导（选脚本 → 填 key 或登录 → 授权能力 → 测试连接 → 标作用域）→ 脚本管理（查看/新建/测试/停用）→ dashboard 编辑 → 阈值（70/90）→ 周期 → 数据保留 → 危险操作（删除账号、清空数据）与其他操作视觉分离。
+
+### 9.5 通知
+
+默认关。开启后只在跨越阈值时发一次：「5 小时窗口已用 90%，约 12 分钟后重置」。
+
+---
+
+## 10. 里程碑（macOS 优先）
+
+### 当前可运行范围（M0）
+
+在安装 Rust 和 Xcode 命令行工具的 macOS 上运行 `make run`，或直接打开构建产物 `target/TokenTray.app`。应用仅出现在菜单栏。本地构建使用临时签名，尚未公证。
+
+- 每 30 秒和唤醒时刷新 Codex，点击刷新按钮也只读本机。按修改时间选取最近 12 个 rollout，每个最多读取末尾 2 MiB。取各文件最后一个包含默认额度组的事件，再按观测时间选最新一条。只识别 300 / 10080 分钟的窗口。超过一小时标陈旧，重置后隐藏数值。很长的非额度事件可能把有效记录挤出扫描范围。
+- 账号作用域暂为 `unknown`。本地历史可能来自上一个登录账号。OpenRouter 仅在点击「查询」或在密钥框按回车时联网，按总额度减总消耗计算美元余额，十分钟后标陈旧。输入仅限 Billing 只读管理密钥，客户端无法验证密钥是否被额外授权。提交查询或关闭面板都会清空密钥输入框。
+- `make test` 构建应用并执行离线测试。已有有效本机额度记录时，可运行 `target/TokenTray.app/Contents/MacOS/TokenTray --check-codex` 检查从读取、异步回调到 Swift 解码的完整路径，结果不打印个人用量。
+- 当前只支持固定来源及数字部件。额度用细条辅助显示已用比例，超额时保留真实百分比，窗口重置后隐藏细条。相同来源的时间文案一致时只显示一次。后文中的用户脚本、配置变更、持久化、会话认证、图表和编辑器按下表分期实现。
+
+### 计划与验收
+
+| 里程碑 | 内容 | 验收信号 |
+|---|---|---|
+| **T0 复用评估**（1 天） | 评估 quotas、Codex App Server 与 rollout | 见下方取舍，真实账号验证单列 |
+| **M0 骨架** | Rust core + tokio + C ABI + 两个固定读取器（Codex rollout、OpenRouter）+ macOS 菜单栏 | 窗口换序、陈旧、无数据、唤醒过期、独立来源、负余额、版本错配、golden 测试；真实订阅窗口与真实余额分别验收 |
+| **M1 脚本与授权** | 先验证一个内置脚本和一个用户脚本，再扩展官方源、Claude statusline 转发、Keychain、定时退避、设置和脚本 CLI | 沙箱、超时、字段筛选、同域越权、重定向、429、恢复原配置、凭证隔离均有回归测试 |
+| **M2 会话认证** | WKWebView 登录 + cookie jar + `session_expired` 重新登录；多步请求 `next()`；至少 1 个 cookie 型源（Cursor 或火山控制台）跑通 | 登录后 cookie 只发往声明域名；401 后 UI 出现「重新登录」且恢复；cookie 不出现在日志/快照/配置，脚本也读不到 `Set-Cookie` |
+| **M3 可定制 dashboard** | 三种部件 + 编辑模式 + 配置校验 + 离线观测恢复 | 跨单位聚合被拒绝并指出是哪条；引用缺失 balance 显示 misconfigured 而非 0；>5 类的环形图自动降级为条形 |
+| **M4 本地源** | Codex rollout 补全（最小版已在 M0）、Claude Code JSONL（只有 token 用量，没有额度窗口） | 没有有效窗口时显示「无数据」而非 0；大文件走 core 预筛，对话内容不进 JS |
+| **M5（可选）** | 其余内部接口脚本（Claude oauth usage、ChatGPT wham、Copilot internal） | 单独立项 |
+
+**T0 初步取舍**：[quotas 0.8.0](https://docs.rs/crate/quotas/0.8.0) 有 Rust 库和 CLI，覆盖 Claude、Codex、MiniMax、Kimi、GLM 等。其自动发现凭证和终端依赖不适合直接接管本应用的授权与读取，先参考字段映射，不引入整个库。本机 codex-cli 0.180.0 生成的 Schema 确认额度读取方法存在，重置时刻和窗口时长可空。App Server 的登录、进程开销和多账号隔离仍需实测。M0 先读本机日志，仅标「本机日志」，不推断当前登录身份。后续优先验证客户端协议，不静默切换来源。
+
+**不在计划内**：趋势线、耗尽预测、CSV 导出，要做就单独立项。预测尤其不做：百分比是黑盒、样本又少，算出的时间看着精确却不可靠。
+
+**排序理由**：M2（会话）排在 M3（dashboard）之前，因为「能不能拿到数据」比「怎么好看」更靠前；M0 的端到端验收必须包含**一条真实订阅窗口**路径（v1 评审项），不能只用余额验证窗口语义。
+
+---
+
+## 11. 测试与分发
+
+**测试**
+- 脚本：fixture 驱动的 `script test`；沙箱逃逸测试；资源上限测试（死循环、内存炸弹、超大输入）；白名单测试（请求未声明 host 被拒）；凭证不泄漏测试（错误信息、输出与日志中不含密钥/cookie，URL 里的占位符被拒绝，`Set-Cookie` 不进脚本）；重定向测试（跳到未授权主机或降级到 http 都停止）；文件筛选测试（对话内容不进脚本，没写 `pick` 被拒绝）；多步请求测试（超过 5 步停止）。
+- core：范围断言测试；widget 配置校验测试；并发测试（手动刷新合并、信号量上限、配置变更取消在飞请求）；调度用假时钟；属性测试——**快照里任何数值都必须带 `source`、`fetched_at` 与 `observed_at`**；只推进假时钟、不给新数据，倒计时、陈旧、窗口过期也要跟着变。
+- 格式化：相对时间粒度、金额位数、百分比取整的规则只写在 core，配一份「输入 → 期望文字」测试向量，两个 shell 共用；覆盖 59 秒、60 分钟、24 小时、超额、负余额。
+- shell：UI 测试吃 `fixtures/*.json`，不编译 Rust。
+- 手工：真实账号在 macOS 上跑一遍（睡眠唤醒、断网、key 失效、cookie 过期、脚本改坏）。
+
+**分发**
+- Developer ID 签名 + 公证，`.app` 装 `.dmg`；最低 macOS 13。
+- **不开 App Sandbox**：沙箱会挡住本地文件源（`~/.codex`、`~/.claude`）与 WKWebView 登录的数据存储。代价是不进 Mac App Store。
+- 读钥匙串 + 联网 + 持会话 cookie 的应用在 Gatekeeper 下会被重点盘问，签名与公证是发布前置。
+
+---
+
+## 12. Windows（推后，边界已留）
+
+- 托盘：Win32 `Shell_NotifyIcon` + 隐藏消息窗口。面板：**C++20 + WinUI 3 XAML Islands**（推荐 W1；纯 Win32 + Direct2D 自绘要手搓文本排版/DPI/UIA，隐性成本最大）。
+- 因为 `WidgetView` 由 core 解析、shell 只画，第二套 shell 的工作量 = 渲染 + 设置窗口，不含业务规则。
+- 分发形态（MSIX vs 签名安装包）要在开工时定死，它决定 WinUI 3 的部署模型。
+- `secret_get` / 会话回调在 Windows 上换成 Credential Manager。
+
+---
+
+## 13. 风险与待决
+
+| 风险 | 影响 | 处置 |
+|---|---|---|
+| **脚本层 = 插件系统** | 安全面与兼容债 | 能力声明 + 首次授权 + core 强制白名单 + 输出校验 + 不远程下载 |
+| **持活会话 cookie** | 凭证价值最高 | 不做浏览器导入；登录由用户亲眼完成；每账号独立 jar；只用于授权操作 |
+| 脚本/接口语义漂移 | 出现「可信的错数字」 | core 范围 + 语义检查，不通过即停止显示（v1 评审阻断项）；首次取数和低用量时仍可能漏过（§6.1） |
+| 组织级统计被误读成个人 | 看到陌生大额数字 | 强制 `scope` 标注 + 首次接入提示 |
+| Admin key 权限过大 | 泄露影响面大 | 最小权限文案 + 不落盘 + 不日志；只读变体见下方缺口 |
+| 平台百分比黑盒 | 跨平台比较误导 | 禁止跨账号合计与排序；托盘只显示钉住项；「剩多少」不给编造绝对值 |
+| 面板 340pt 塞不下太多部件 | 可读性崩 | 部件 ≤8；环形 ≤5 类；密度档 8 |
+| QuickJS 单线程 | 脚本并发受限 | 先隔离运行，实测后再决定是否并行 |
+| 大文件进 JS | 超时/内存爆 | core 按声明的字段流式筛选，输入上限 2MB |
+| 本地日志混有完整对话 | 隐私泄漏 | core 固定字段上限，授权框列出实际字段（§6.1、§6.2） |
+| 改动用户的 Claude Code 配置 | 弄坏原有状态栏 | 主动开启、先展示改动、备份、关闭时还原（§6.6） |
+
+**实现前必须核实的缺口**
+- GLM、Kimi 的接口没有文档，字段随时可能变，接入时用真实账号录 fixture；GLM 团队版的返回是否不同。火山的额度接口有没有官方文档。
+- statusline 转发与用户现有脚本是否兼容（多行、颜色、耗时）。
+- 各家 rate-limit 政策（决定 §8 的周期是否可行）。
+- OpenAI admin key 的只读变体：第三方文档提到 `api.usage.read` 权限，官方文档待确认。Anthropic 已核实：Enterprise 有 `read:analytics`，Console 组织文档只列出 Admin key 与 `org:admin`。
+- 火山控制台的 CSRF 值来自响应体（用 `next()`）还是 cookie（用 `{{cookies.<名>}}`）。
+
+**已核实（2026-12-24）**：Anthropic Analytics API 的权限、分页、延迟、粒度（§2.2、§8，[官方文档](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api)）；Claude Code statusline 的 `rate_limits`（§2.1，[官方文档](https://code.claude.com/docs/en/statusline)）；Codex rollout 的额度字段（§2.1，仅本机一个账号，2026-11-09 至 12-24）；MiniMax 额度接口（§2.1，[官方文档](https://platform.minimax.cn/docs/m-plan/usage-rules)）；[SiliconFlow](https://docs.siliconflow.com/cn/api-reference/userinfo/get-user-info) 与 [Moonshot](https://platform.kimi.ai/docs/api/balance) 余额接口有官方文档；`rquickjs` 0.15 的限制 API（§6.2，[docs.rs](https://docs.rs/rquickjs/latest/rquickjs/struct.Runtime.html)）；reqwest 重定向行为（§6.2，[源码](https://github.com/seanmonstar/reqwest/blob/HEAD/src/redirect.rs)）。
