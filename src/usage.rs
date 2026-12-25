@@ -189,7 +189,8 @@ impl Jsonl {
         };
         // Historical rows can still establish a baseline for cumulative counters.
         let result = (self.decode)(cursor, &row, location);
-        if timestamp(&row).is_ok_and(|at| at <= cutoff) && row["type"] != "session_meta" {
+        let at = timestamp(&row).or_else(|_| timestamp(&row["message"]));
+        if at.is_ok_and(|at| at <= cutoff) && row["type"] != "session_meta" {
             return Ok(None);
         }
         result

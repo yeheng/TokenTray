@@ -62,6 +62,17 @@ pub(super) static AGENTS: &[Agent] = &[
         }),
     },
     Agent {
+        id: "mcode",
+        label: "mcode",
+        reader: Reader::Jsonl(Jsonl {
+            roots: &[".minimax/v2/sessions"],
+            matches: |name| name == "messages.jsonl",
+            relevant: |line| line.contains("\"assistant\"") && line.contains("\"usage\""),
+            decode: |_, row, _| mcode(row),
+            replace_partial: true,
+        }),
+    },
+    Agent {
         id: "zcode",
         label: "ZCode",
         reader: Reader::Direct(zcode),
@@ -260,24 +271,38 @@ fn grok(row: &Value, session: &Key, offset: u64) -> Result<Option<Event>, Health
 }
 
 fn pi(row: &Value) -> Result<Option<Event>, Health> {
-    use rust_decimal::Decimal;
     let message = &row["message"];
-    let u = &message["usage"];
-    if row["type"] != "message" || message["role"] != "assistant" || u.is_null() {
+    if row["type"] != "message" || message["role"] != "assistant" || message["usage"].is_null() {
         return Ok(None);
     }
     let at = timestamp(row)?;
+    Ok(Some(assistant_usage(message, at, row["id"].as_str())?))
+}
+
+fn mcode(row: &Value) -> Result<Option<Event>, Health> {
+    let message = &row["message"];
+    if message["role"] != "assistant" || message["usage"].is_null() {
+        return Ok(None);
+    }
+    let at = timestamp(message)?;
+    Ok(Some(assistant_usage(
+        message,
+        at,
+        row["message_id"].as_str(),
+    )?))
+}
+
+fn assistant_usage(message: &Value, at: i64, entry: Option<&str>) -> Result<Event, Health> {
+    use rust_decimal::Decimal;
+    let u = &message["usage"];
     let id = match message["responseId"].as_str().filter(|id| !id.is_empty()) {
         Some(id) => key(&serde_json::to_vec(&(message["provider"].as_str(), id)).unwrap()),
         None => {
-            let entry = row["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or(Health::SchemaChanged)?;
+            let entry = entry.filter(|id| !id.is_empty()).ok_or(Health::SchemaChanged)?;
             key(&serde_json::to_vec(&(at, entry)).unwrap())
         }
     };
-    // Pi reports disjoint input categories. Reasoning is included in output.
+    // Pi and mcode report disjoint input categories. Reasoning is included in output.
     let parts = [
         u["input"].as_u64().ok_or(Health::SchemaChanged)?,
         optional_count(&u["cacheRead"])?,
@@ -301,7 +326,7 @@ fn pi(row: &Value) -> Result<Option<Event>, Health> {
         })
         .and_then(|price| price.checked_mul(Decimal::from(10_000_000_000u64)))
         .and_then(|v| u64::try_from(v.round()).ok());
-    Ok(Some(Event {
+    Ok(Event {
         id,
         at,
         complete: message["stopReason"] != "pending",
@@ -311,7 +336,7 @@ fn pi(row: &Value) -> Result<Option<Event>, Health> {
             hour_writes,
             ticks,
         }],
-    }))
+    })
 }
 
 fn zcode(home: &Path, now: i64) -> Result<History, Health> {

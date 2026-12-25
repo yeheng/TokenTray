@@ -1,189 +1,241 @@
 import SwiftUI
 
+extension Color {
+    private static func adaptive(_ light: Int, _ dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
+
+    static let paper = adaptive(0xFBFCFB, 0x171D1C)
+    static let ink = adaptive(0x172721, 0xF0F6F4)
+    static let subdued = adaptive(0x56645F, 0xACBDB7)
+    static let rule = adaptive(0xDCE4E0, 0x394542)
+    static let jade = adaptive(0x007564, 0x60D6BF)
+    static let caution = adaptive(0x995300, 0xFFC074)
+    static let critical = adaptive(0xB0431E, 0xFF9779)
+    static let cacheRead = adaptive(0x4863A1, 0x8EAFF3)
+    static let tokenOutput = adaptive(0xB16B14, 0xF4B762)
+    static let cacheWrite = adaptive(0x925598, 0xCA94D4)
+    static let track = adaptive(0xDFE7E4, 0x3E4D49)
+}
+
+struct QuotaMeter: View {
+    let title: String
+    let used: Double
+    let reset: String
+    var stale = false
+
+    static func remaining(_ used: Double) -> Double { min(100, max(0, 100 - used)) }
+
+    static func remainingText(_ used: Double) -> String {
+        let value = remaining(used)
+        if value > 0 && value < 0.1 { return "<0.1%" }
+        return value.formatted(.number.precision(.fractionLength(0...1))) + "%"
+    }
+
+    static func resetText(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let day = calendar.isDateInToday(date) ? "今天" : calendar.isDateInTomorrow(date) ? "明天" :
+            date.formatted(.dateTime.month(.twoDigits).day(.twoDigits))
+        return day + " " + date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) + " 重置"
+    }
+
+    var body: some View {
+        let remaining = Self.remaining(used)
+        let accent: Color = stale ? .subdued : used >= 90 ? .critical : used >= 70 ? .caution : .jade
+        let value = Self.remainingText(used)
+        let detail = "已用 " + used.formatted() + "%"
+        return VStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(title.replacingOccurrences(of: "小时窗口", with: "小时")).fontWeight(.medium)
+                if !reset.isEmpty { Text(reset).font(.callout).foregroundStyle(Color.subdued) }
+                Spacer(minLength: 0)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    if used >= 90 {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(accent)
+                    }
+                    Text(used >= 100 ? "已耗尽" : "剩余").font(.callout).foregroundStyle(Color.subdued)
+                    Text(value).font(.system(size: 17, weight: .semibold)).foregroundStyle(accent)
+                }.fixedSize()
+            }
+            Canvas { context, size in
+                let ticks = 34
+                let step = (size.width + 2) / CGFloat(ticks)
+                var scale = Path()
+                for index in 0..<ticks {
+                    let rect = CGRect(x: CGFloat(index) * step, y: 0, width: step - 2, height: size.height)
+                    scale.addRoundedRect(in: rect, cornerSize: CGSize(width: 1.4, height: 1.4))
+                }
+                context.fill(scale, with: .color(.track))
+                context.clip(to: scale)
+                let width = size.width * remaining / 100
+                context.fill(Path(CGRect(x: 0, y: 0, width: width, height: size.height)), with: .color(accent))
+            }.frame(height: 9).accessibilityHidden(true)
+            if used > 100 {
+                Text(detail).font(.callout).foregroundStyle(accent).frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .monospacedDigit().help(detail)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title)，剩余 \(value)，\(detail)，\(reset)")
+    }
+}
+
 struct Panel: View {
     @ObservedObject var tray: Tray
-    @Environment(\.colorScheme) private var scheme
+    @State private var querying: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private func tone(_ light: Int, _ dark: Int) -> Color {
-        let hex = scheme == .dark ? dark : light
-        return Color(red: Double(hex >> 16) / 255, green: Double(hex >> 8 & 255) / 255,
-                     blue: Double(hex & 255) / 255)
-    }
-
-    private var ink: Color { tone(0x0F172A, 0xF8FAFC) }
-    private var muted: Color { tone(0x475569, 0x94A3B8) }
-    private var border: Color { tone(0xCBD5E1, 0x475569) }
-    private var danger: Color { tone(0xB91C1C, 0xFCA5A5) }
-
-    private func metric(_ row: Snapshot.Widget, percent: Double?, showTime: Bool) -> some View {
-        let current = row.state == "ok"
-        let warning = current && row.severity != "ok"
-        let status = row.severity == "exhausted" ? "已耗尽" : "即将耗尽"
-        let accent: Color
-        switch (current, row.severity) {
-        case (false, _): accent = muted
-        case (_, "ok"): accent = tone(0x15803D, 0x22C55E)
-        case (_, "warn"): accent = tone(0xB45309, 0xF59E0B)
-        default: accent = danger
-        }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(row.title).font(.body.weight(.medium))
-                if warning {
-                    Label(status, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.medium)).foregroundStyle(accent)
+    private func tab(_ pane: Tray.Pane, _ title: String) -> some View {
+        let selected = tray.pane == pane
+        return Button {
+            tray.pane = pane
+        } label: {
+            Text(title).font(.system(size: 14, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Color.jade : .subdued)
+                .frame(width: 46, height: 46)
+                .contentShape(Rectangle())
+                .overlay(alignment: .bottom) {
+                    Capsule().fill(Color.jade).frame(width: selected ? 30 : 0, height: 2)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
                 }
-                Spacer(minLength: 0)
-                Text(row.primary)
-                    .font(.system(.title2, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(current ? ink : muted)
-            }
-            if let percent, row.state != "no_data" {
-                GeometryReader { proxy in
-                    Capsule().fill(border.opacity(0.65))
-                        .overlay(alignment: .leading) {
-                            Capsule().fill(accent)
-                                .frame(width: proxy.size.width * min(max(percent, 0), 100) / 100)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: percent)
-                        }
-                }.frame(height: 5)
-            }
-            if !row.secondary.isEmpty || showTime {
-                HStack {
-                    Text(row.secondary)
-                    if showTime {
-                        Spacer()
-                        Text(row.freshness).multilineTextAlignment(.trailing)
-                    }
-                }.font(.callout).foregroundStyle(muted)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(warning ? "\(row.a11ySummary)，\(status)" : row.a11ySummary)
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func query(_ source: Snapshot.Source) {
-        guard !source.fetching, let key = tray.draftKeys.removeValue(forKey: source.id),
-              !key.isEmpty, !key.utf8.contains(0) else { return }
-        tray.send("refresh_source", source: source.id, key: key)
+    private var header: some View {
+        let usage = tray.pane == .usage
+        let local = tray.pane == .overview && tray.sourceIDs.contains("codex-rollout")
+        let refresh = usage ? "刷新本机记录" : "刷新额度"
+        return HStack(spacing: 4) {
+            tab(.overview, "概览")
+            tab(.usage, "用量")
+            tab(.accounts, "账号")
+            Spacer()
+            Button {
+                if usage, let agents = tray.snapshot?.dashboard.agents {
+                    let source = agents.first { $0.source == tray.localSource } ?? agents.first
+                    tray.send("refresh_local", source: source?.source)
+                } else {
+                    tray.updateSubscriptions(force: true)
+                    if local { tray.send("refresh_codex") }
+                }
+            } label: {
+                Image(systemName: "arrow.clockwise").frame(width: 30, height: 30).contentShape(Rectangle())
+            }
+            .disabled(usage ? tray.snapshot?.dashboard.usageFetching == true :
+                        !local && !tray.overviewProfiles.contains { !$0.expired })
+            .buttonStyle(.plain).accessibilityLabel(refresh)
+            .keyboardShortcut("r", modifiers: []).help("\(refresh) (R)")
+            Menu {
+                Button("管理账号") { tray.pane = .accounts }
+                Divider()
+                Button("退出 TokenTray") { NSApp.terminate(nil) }.keyboardShortcut("q")
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 28, height: 28).contentShape(Rectangle())
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("更多操作").help("更多操作")
+        }.padding(.horizontal, 9)
     }
 
     private func sourceSection(_ source: Snapshot.Source, rows: [Snapshot.Widget]) -> some View {
         let sameTime = rows.allSatisfy { $0.freshness == rows.first?.freshness }
         let local = source.id == "codex-rollout"
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                Image(systemName: local ? "terminal" : "network").frame(width: 16).foregroundStyle(muted)
-                    .accessibilityHidden(true)
+            HStack(spacing: 7) {
                 Text(source.label).font(.headline).layoutPriority(1)
-                Spacer(minLength: 4)
+                Spacer(minLength: 0)
                 if source.fetching {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel(local ? "正在读取本机记录" : "正在查询余额")
+                } else if source.secretLabel != nil {
+                    Button(querying == source.id ? "取消" : "查询") {
+                        tray.draftKeys.removeAll()
+                        querying = querying == source.id ? nil : source.id
+                    }.buttonStyle(.borderless).foregroundStyle(Color.jade)
+                } else if sameTime, let time = rows.first?.freshness {
+                    Text(time).font(.callout).foregroundStyle(Color.subdued).multilineTextAlignment(.trailing)
                 }
-                if sameTime, let time = rows.first?.freshness {
-                    Text(time).font(.callout).foregroundStyle(muted).multilineTextAlignment(.trailing)
-                }
-            }
-            .help(source.host ?? "~/.codex/sessions")
+            }.help(source.host ?? "~/.codex/sessions")
 
-            if !source.message.isEmpty && !source.fetching {
+            if !source.message.isEmpty && !source.fetching && (source.fetchedAt != nil || source.health != "auth_required") {
                 let empty = source.health == "no_data" || source.health == "auth_required"
                 let message = local && source.health == "no_data"
                     ? "\(source.message)，使用 Codex 后可刷新" : source.message
                 Label(message, systemImage: empty ? (local ? "clock" : "key") : "exclamationmark.circle")
-                    .font(.callout).foregroundStyle(empty ? muted : danger)
+                    .font(.callout).foregroundStyle(empty ? Color.subdued : .critical)
             }
             ForEach(rows, id: \.balance) { row in
                 let balance = source.balances.first { $0.id == row.balance }
-                metric(row, percent: balance?.measure?.pct, showTime: !sameTime)
-            }
-            if let label = source.secretLabel {
-                let draft = Binding(get: { tray.draftKeys[source.id] ?? "" },
-                                    set: { tray.draftKeys[source.id] = $0 })
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        SecureField(label, text: draft, prompt: Text(label).foregroundColor(muted))
-                            .textFieldStyle(.roundedBorder)
-                            .onSubmit { query(source) }
-                        Button("查询") { query(source) }
-                            .buttonStyle(.bordered)
-                            .disabled(draft.wrappedValue.isEmpty || source.fetching)
-                    }.controlSize(.large)
-                    Text(source.scope == "unknown" ? "仅本次查询 · 不保存密钥 · 作用域未核实" : "仅本次查询 · 不保存密钥")
-                        .font(.callout).foregroundStyle(muted)
+                if let used = balance?.measure?.pct, row.state != "no_data" {
+                    QuotaMeter(title: row.title, used: used, reset: row.secondary, stale: row.state != "ok")
+                } else {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(row.title)
+                        Spacer()
+                        Text(row.primary).font(.title2.weight(.semibold)).monospacedDigit()
+                    }.accessibilityElement(children: .ignore).accessibilityLabel(row.a11ySummary)
+                    if !row.secondary.isEmpty { Text(row.secondary).font(.callout).foregroundStyle(Color.subdued) }
+                }
+                if !sameTime || (!local && row.balance == rows.last?.balance) {
+                    Text(row.freshness).font(.callout).foregroundStyle(Color.subdued)
                 }
             }
-        }
-        .padding(.vertical, 14)
+            if querying == source.id, source.secretLabel != nil {
+                KeyQuery(tray: tray, source: source, muted: .subdued, button: "查询") { querying = nil }
+            }
+        }.padding(.vertical, 16)
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let message = tray.problem {
-                Label(message, systemImage: "exclamationmark.circle").foregroundStyle(danger).padding(.top, 12)
+                Label(message, systemImage: "exclamationmark.circle").foregroundStyle(Color.critical).padding(.top, 12)
             }
             if tray.pane == .accounts {
-                Accounts(tray: tray, muted: muted)
+                Accounts(tray: tray, muted: .subdued)
             } else if let snapshot = tray.snapshot, tray.pane == .usage {
-                UsageChart(tray: tray, snapshot: snapshot, muted: muted, border: border)
-            } else if let snapshot = tray.snapshot {
-                ForEach(snapshot.accounts) { account in
-                    ForEach(account.sources) { source in
-                        if account.id != snapshot.accounts.first?.id || source.id != account.sources.first?.id {
-                            Divider().overlay(border)
+                UsageChart(tray: tray, snapshot: snapshot, muted: .subdued, border: .rule)
+            } else if tray.pane == .overview {
+                if tray.overviewEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("还没有订阅或余额来源").font(.title3.weight(.semibold))
+                        Text("添加账号后，在这里查看剩余额度和重置时间。")
+                            .foregroundStyle(Color.subdued).fixedSize(horizontal: false, vertical: true)
+                        Button { tray.pane = .accounts } label: {
+                            Label(tray.profiles.isEmpty ? "添加账号或来源" : "管理账号", systemImage: tray.profiles.isEmpty ? "plus" : "person.crop.circle")
+                        }.buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 6)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 24)
+                } else {
+                    Accounts(tray: tray, muted: .subdued)
+                    let sources = tray.addedSources
+                    ForEach(sources) { source in
+                        if !tray.overviewProfiles.isEmpty || source.id != sources.first?.id {
+                            Divider().overlay(Color.rule)
                         }
-                        sourceSection(source, rows: snapshot.dashboard.widgets.filter {
-                            $0.account == account.id && $0.source == source.id
-                        })
+                        sourceSection(source, rows: tray.snapshot?.dashboard.widgets.filter {
+                            $0.source == source.id
+                        } ?? [])
                     }
                 }
             }
-        }
-        .padding(.horizontal, 16)
-        .fixedSize(horizontal: false, vertical: true)
+        }.padding(.horizontal, 17).fixedSize(horizontal: false, vertical: true)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("TokenTray").font(.headline)
-                Spacer()
-                Picker("面板", selection: $tray.pane) {
-                    Text("概览").tag(Tray.Pane.overview)
-                    Text("用量").tag(Tray.Pane.usage)
-                    Text("账号").tag(Tray.Pane.accounts)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 174)
-                Button {
-                    if tray.pane == .accounts { tray.updateSubscriptions(force: true) }
-                    else if tray.pane == .usage, let agents = tray.snapshot?.dashboard.agents {
-                        let source = agents.first { $0.source == tray.localSource } ?? agents.first
-                        tray.send("refresh_local", source: source?.source)
-                    } else { tray.send("refresh_local") }
-                } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel(tray.pane == .accounts ? "刷新订阅额度" : "刷新本机记录")
-                    .keyboardShortcut("r", modifiers: [])
-                    .help(tray.pane == .accounts ? "刷新订阅额度 (R)" : "刷新本机记录 (R)")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            Divider().overlay(border)
+            header
+            Divider().overlay(Color.rule)
             ViewThatFits(in: .vertical) {
                 content
                 ScrollView { content }
             }
-            .background(tone(0xFFFFFF, 0x1B2336))
-            Divider().overlay(border)
-            HStack {
-                Text(tray.pane == .accounts ? "订阅额度由官方 CLI 提供" : "本机记录不区分登录账号").font(.callout).foregroundStyle(muted)
-                Spacer()
-                Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 8)
         }
         .frame(width: 340).frame(maxHeight: 420)
         .fixedSize(horizontal: true, vertical: true)
-        .foregroundStyle(ink)
-        .background(tone(0xF8FAFC, 0x0F172A))
+        .onChange(of: tray.pane) { _ in querying = nil }
+        .foregroundStyle(Color.ink).background(Color.paper).tint(.jade)
     }
 }

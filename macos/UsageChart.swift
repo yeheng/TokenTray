@@ -9,14 +9,9 @@ struct UsageChart: View {
     @ObservedObject var tray: Tray
     let snapshot: Snapshot
     let muted, border: Color
-    @Environment(\.colorScheme) private var scheme
     @State private var highlighted: Int?
 
-    private var colors: [Color] {
-        scheme == .dark
-            ? [Color(red: 0.45, green: 0.68, blue: 1), .mint, .orange, .purple]
-            : [Color(red: 0.14, green: 0.37, blue: 0.78), .teal, .orange, .purple]
-    }
+    private let colors: [Color] = [.jade, .cacheRead, .tokenOutput, .cacheWrite]
 
     private func day(_ date: Date) -> String {
         date.formatted(.dateTime.month(.twoDigits).day(.twoDigits))
@@ -44,8 +39,8 @@ struct UsageChart: View {
                     RectangleMark(xStart: .value("开始", Double(i) + 0.15),
                                   xEnd: .value("结束", Double(i) + 0.85),
                                   yStart: .value("基线", 0.0), yEnd: value)
-                        .cornerRadius(3)
-                        .foregroundStyle(colors[0].opacity(i == focus ? 1 : 0.63))
+                        .cornerRadius(2)
+                        .foregroundStyle(colors[0].opacity(i == focus ? 1 : 0.72))
                 } else {
                     LineMark(x: x, y: value).foregroundStyle(colors[0]).lineStyle(StrokeStyle(lineWidth: 2))
                     PointMark(x: x, y: value).foregroundStyle(colors[0]).symbolSize(i == focus ? 58 : 14)
@@ -120,14 +115,25 @@ struct UsageChart: View {
                 for i in parts.indices where parts[i] > 0 {
                     let end = start + 360 * shares[i]
                     var sector = Path()
-                    sector.move(to: center)
                     sector.addArc(center: center, radius: radius, startAngle: .degrees(start),
                                   endAngle: .degrees(end), clockwise: false)
+                    sector.addArc(center: center, radius: radius - 16, startAngle: .degrees(end),
+                                  endAngle: .degrees(start), clockwise: true)
                     sector.closeSubpath()
                     context.fill(sector, with: .color(colors[i]))
+                    context.stroke(sector, with: .color(.paper), lineWidth: 1.5)
                     start = end
                 }
-            }.frame(width: 112, height: 112).accessibilityHidden(true)
+            }.frame(width: 112, height: 112)
+                .overlay {
+                    if window.total > window.output {
+                        let hit = Double(window.cached) / Double(window.total - window.output)
+                        VStack(spacing: 2) {
+                            Text(hit, format: .percent.precision(.fractionLength(1))).font(.headline)
+                            Text("缓存命中率").font(.caption).foregroundStyle(muted)
+                        }.accessibilityElement(children: .combine)
+                    }
+                }
             VStack(alignment: .leading, spacing: write > 0 ? 4 : 10) {
                 ForEach(parts.indices, id: \.self) { i in
                     VStack(alignment: .leading, spacing: 2) {
@@ -192,7 +198,7 @@ struct UsageChart: View {
                     ForEach(sources, id: \.source) { item in
                         Text(item.name).tag(item.source)
                     }
-                }.pickerStyle(.menu).labelsHidden().frame(width: 132)
+                }.pickerStyle(.menu).labelsHidden().frame(width: 135)
                 Spacer(minLength: 2)
                 if fetching { ProgressView().controlSize(.small) }
                 Picker("最近", selection: $tray.hours) {
@@ -201,16 +207,16 @@ struct UsageChart: View {
                     }
                 }.pickerStyle(.menu).labelsHidden().frame(width: 138)
             }
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
                 if let window, window.total > 0 {
-                    Text(window.average).font(.callout).foregroundStyle(muted).lineLimit(1).minimumScaleFactor(0.8)
-                        .help("按完整时段计算平均 Token 数，包含无记录的时段")
-                } else { Text("本机用量").foregroundStyle(muted) }
-                Spacer()
-                if let window, window.total > 0 {
-                    Text(window.total.formatted()).font(.title2.weight(.semibold)).monospacedDigit()
+                    Text(window.total.formatted()).font(.system(size: 24, weight: .semibold))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65).layoutPriority(1)
                     Text("Token").foregroundStyle(muted)
-                }
+                    Spacer(minLength: 0)
+                    Text(window.average).font(.callout).foregroundStyle(muted).monospacedDigit()
+                        .multilineTextAlignment(.trailing).minimumScaleFactor(0.8)
+                        .help("按完整时段计算平均 Token 数，包含无记录的时段")
+                } else { Text("本机用量").font(.title3.weight(.semibold)) }
             }
             HStack {
                 Picker("图表类型", selection: $tray.chart) {
@@ -237,12 +243,9 @@ struct UsageChart: View {
             }.frame(maxWidth: .infinity).frame(height: 148)
             Divider().overlay(border)
             HStack {
-                if let window, window.total > 0 {
+                if (window?.total ?? 0) > 0 {
                     if tray.chart == .models {
                         Text("费用估算 · 非账单").help("优先采用日志费用，缺失时按已知 API 单价估算")
-                    } else if tray.chart == .pie && window.total > window.output {
-                        let hit = Double(window.cached) / Double(window.total - window.output)
-                        Text("缓存命中率 \(hit, format: .percent.precision(.fractionLength(1)))")
                     } else {
                         Text(tray.chart == .pie ? "输入与输出构成" : "悬停或用方向键查看")
                     }
@@ -262,8 +265,10 @@ struct UsageChart: View {
                     } else { Text("末次记录 \(last, style: .time)") }
                 }
             }.font(.callout).foregroundStyle(muted)
+            Label("本机记录不区分登录账号", systemImage: "desktopcomputer")
+                .font(.callout).foregroundStyle(muted)
         }
-        .padding(.vertical, 14)
+        .padding(.vertical, 16)
         .onChange(of: tray.localSource) { _ in highlighted = nil }
         .onChange(of: tray.hours) { _ in highlighted = nil }
         .onChange(of: tray.chart) { _ in highlighted = nil }

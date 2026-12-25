@@ -4,15 +4,54 @@ import SwiftUI
 @MainActor
 final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
     enum Pane { case overview, usage, accounts }
-    @Published var pane = Pane.overview
-    @Published var profiles = Profile.load() {
+    @Published var pane = Pane.overview {
+        didSet { draftKeys.removeAll() }
+    }
+    private let preferences: UserDefaults
+    @Published var profiles: [Profile] {
         didSet {
             if let data = try? JSONEncoder().encode(profiles) {
-                UserDefaults.standard.set(data, forKey: "profiles")
+                preferences.set(data, forKey: "profiles")
             }
         }
     }
-    @Published var subscriptions: [String: Subscription] = [:]
+    @Published var subscriptions: [String: Subscription] = [:] {
+        didSet { setIcon() }
+    }
+    @Published private(set) var sourceIDs: [String] {
+        didSet {
+            preferences.set(sourceIDs, forKey: "overviewSources")
+            setIcon()
+        }
+    }
+
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        profiles = Profile.load(from: preferences)
+        sourceIDs = preferences.stringArray(forKey: "overviewSources") ?? []
+        super.init()
+    }
+
+    var overviewProfiles: [Profile] { profiles.filter(\.connected) }
+    var catalog: [Snapshot.Source] {
+        snapshot?.accounts.flatMap(\.sources).filter { $0.secretLabel != nil || $0.id == "codex-rollout" } ?? []
+    }
+    var addedSources: [Snapshot.Source] {
+        let sources = catalog
+        return sourceIDs.compactMap { id in sources.first { $0.id == id } }
+    }
+    var overviewEmpty: Bool { overviewProfiles.isEmpty && addedSources.isEmpty }
+
+    func addSource(_ source: Snapshot.Source) {
+        guard !sourceIDs.contains(source.id), catalog.contains(where: { $0.id == source.id }) else { return }
+        sourceIDs.append(source.id)
+    }
+
+    func removeSource(_ id: String) {
+        draftKeys[id] = nil
+        sourceIDs.removeAll { $0 == id }
+    }
+
     var lastQuery: [String: Date] = [:]
     @Published var localSource = ""
     @Published var hours = 1
@@ -26,13 +65,24 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     private var expiry: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 菜单栏应用没有默认编辑菜单，快捷键通过响应链交给当前输入框。
+        let menu = NSMenu()
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        menu.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
+        NSApp.mainMenu = menu
+
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.toolTip = "TokenTray"
         popover.delegate = self
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: Panel(tray: self))
+        popover.animates = false
+        let host = NSHostingController(rootView: Panel(tray: self))
+        host.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = host
         setIcon()
         guard let ptr = tm_engine_new() else { problem = "无法启动核心"; return }
         engine = ptr
@@ -61,13 +111,29 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         } else if let button = item.button {
             reload()
             NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            let bottom: NSRectEdge = button.isFlipped ? .maxY : .minY
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: bottom)
             popover.contentViewController?.view.window?.makeKey()
         }
     }
 
     private func setIcon() {
-        let first = snapshot?.dashboard.widgets.first
+        guard let item else { return }
+        if let profile = overviewProfiles.first {
+            let window = subscriptions[profile.id]?.windows?.first
+            let current = window.flatMap { w in
+                (w.reset ?? .infinity) > Date().timeIntervalSince1970 ? w : nil
+            }
+            let icon = current.map { $0.used >= 90 ? "exclamationmark.circle.fill" :
+                $0.used >= 70 ? "circle.lefthalf.filled" : "circle" } ?? "circle.dashed"
+            let summary = "\(profile.provider.name) · \(profile.name)" + (current.map {
+                " · \($0.title)剩余 \(QuotaMeter.remainingText($0.used))"
+            } ?? "")
+            item.button?.toolTip = summary
+            item.button?.image = NSImage(systemSymbolName: icon, accessibilityDescription: summary)
+            return
+        }
+        let first = snapshot?.dashboard.widgets.first { sourceIDs.contains($0.source) }
         let icon: String
         switch (first?.state, first?.severity) {
         case ("ok", "warn"): icon = "circle.lefthalf.filled"
@@ -191,6 +257,16 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         precondition(Subscription.run(invalid, "refresh").status == "invalid_command")
     }
     precondition(sample.dashboard.widgets.count == 3)
+    precondition([0, 38.5, 92, 100, 102].map(QuotaMeter.remaining) == [100, 61.5, 8, 0, 0])
+    var duplicate = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    var accounts = duplicate["accounts"] as! [[String: Any]]
+    accounts.append(["id": "other", "sources": accounts[0]["sources"]!])
+    duplicate["accounts"] = accounts
+    do {
+        _ = try Snapshot.decode(JSONSerialization.data(withJSONObject: duplicate))
+        fatalError("accepted ambiguous source identifiers")
+    } catch Snapshot.Failure.invalidReference {}
+    precondition(QuotaMeter.remainingText(99.99) == "<0.1%" && QuotaMeter.remainingText(103) == "0%")
     let windows = sample.accounts[0].sources[0].balances
     precondition(windows.map { $0.measure?.pct } == [78, 41])
     precondition(sample.accounts[1].sources[0].balances[0].measure?.pct == nil)
@@ -204,8 +280,37 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
     let keyed = initial.accounts.flatMap(\.sources).filter { $0.secretLabel != nil }
     precondition(keyed.first?.secretLabel == "Billing 只读密钥")
     precondition(keyed.contains { $0.id == "deepseek" && $0.secretLabel == "API Key" })
+    MainActor.assumeIsolated {
+        let suite = "TokenTray.check." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tray = Tray(preferences: defaults)
+        tray.snapshot = initial
+        tray.profiles = [Profile(provider: .claude, name: "未完成")]
+        precondition(tray.overviewEmpty)
+        tray.profiles += [Profile(provider: .codex, name: "工作", connected: true),
+                          Profile(provider: .codex, name: "个人", connected: true, expired: true)]
+        precondition(tray.overviewProfiles.map(\.name) == ["工作", "个人"] && tray.addedSources.isEmpty)
+        tray.addSource(keyed[0])
+        tray.addSource(keyed[0])
+        precondition(tray.addedSources.map(\.id) == ["credits"])
+        tray.draftKeys["credits"] = "test"
+        tray.pane = .accounts
+        precondition(tray.draftKeys.isEmpty)
+        tray.addSource(initial.accounts[0].sources[0])
+        let restored = Tray(preferences: defaults)
+        restored.snapshot = initial
+        precondition(restored.overviewProfiles.count == 2)
+        precondition(restored.addedSources.map(\.id) == ["credits", "codex-rollout"])
+        restored.draftKeys["credits"] = "test"
+        for id in restored.sourceIDs { restored.removeSource(id) }
+        for profile in restored.profiles { restored.remove(profile.id) }
+        precondition(restored.draftKeys.isEmpty && restored.overviewEmpty)
+        let removed = Tray(preferences: defaults)
+        precondition(removed.sourceIDs.isEmpty && removed.profiles.isEmpty)
+    }
     tm_engine_free(engine)
-    print("Swift fixture, version rejection and Rust ABI passed")
+    print("Swift fixture, overview selection, version rejection and Rust ABI passed")
 } else {
     MainActor.assumeIsolated {
         let app = NSApplication.shared

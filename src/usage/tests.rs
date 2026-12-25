@@ -418,6 +418,7 @@ fn longer_windows_backfill_and_expire_on_exact_boundaries() {
 }
 
 const PI: &str = ".pi/agent/sessions/work/session.jsonl";
+const MCODE: &str = ".minimax/v2/sessions/2026/12/25/session/messages.jsonl";
 const ZCODE: &str = ".zcode/cli/db/db.sqlite";
 
 fn pi_row() -> Value {
@@ -459,6 +460,56 @@ fn pi_disjoint_counters_deduplication_and_single_source_refresh() {
     let results = read(Some(&home), NOW, None);
     assert!(matches!(results["pi"], Err(Health::SchemaChanged)));
     assert!(results["claude-code"].is_ok());
+    let bytes = fs::read(home.join("Library/Caches/TokenTray/usage-v1.sqlite3")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
+}
+
+fn mcode_row(output: u64, total: u64, stop: &str) -> Value {
+    json!({"message_id":"private-message-id","turn_id":"private-turn",
+        "message":{"role":"assistant","provider":"minimax","model":"MiniMax-M4",
+        "responseId":"private-response","content":"private-content","stopReason":stop,
+        "timestamp":NOW,"usage":{"input":6,"cacheRead":3,"cacheWrite":2,"output":output,
+        "totalTokens":total,"cost":{"total":0}}}})
+}
+
+#[test]
+fn mcode_reads_nested_usage_deduplicates_and_skips_stale_records() {
+    let (_dir, home) = temp_home();
+    let row = mcode_row(4, 15, "pending");
+    let path = log_file(&home, MCODE, &format!("{row}\n"));
+    log_file(
+        &home,
+        ".minimax/v2/sessions/fork/session/messages.jsonl",
+        &format!("{row}\n"),
+    );
+    log_file(
+        &home,
+        ".minimax/v2/sessions/old/session/messages.jsonl",
+        &json!({"message_id":"old","message":{"role":"assistant",
+            "timestamp":NOW - RETENTION - HOUR,"usage":{"input":"old-schema"}}})
+        .to_string(),
+    );
+    let mut results = read(Some(&home), NOW, Some("mcode"));
+    assert_eq!(results.len(), 1);
+    let w = results["mcode"].as_ref().unwrap().window(NOW, 1).unwrap();
+    assert_eq!(w["total"], 15);
+    assert_eq!(w["uncached"], 6);
+    assert_eq!(w["cached"], 3);
+    assert_eq!(w["cache_write"], 2);
+    assert_eq!(w["output"], 4);
+    assert_eq!(w["models"][0]["name"], "MiniMax-M4");
+    assert_eq!(w["estimated_usd"], Value::Null);
+    assert_eq!(w["partial"], true);
+    append(&path, &format!("{}\n", mcode_row(9, 20, "stop")));
+    results = read(Some(&home), NOW, Some("mcode"));
+    let w = results["mcode"].as_ref().unwrap().window(NOW, 1).unwrap();
+    assert_eq!(w["total"], 20);
+    assert_eq!(w["output"], 9);
+    append(&path, &format!("{}\n", mcode_row(10, 22, "stop")));
+    assert!(matches!(
+        read(Some(&home), NOW, Some("mcode"))["mcode"],
+        Err(Health::SchemaChanged)
+    ));
     let bytes = fs::read(home.join("Library/Caches/TokenTray/usage-v1.sqlite3")).unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
 }

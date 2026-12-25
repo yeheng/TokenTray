@@ -8,6 +8,7 @@ struct Snapshot: Decodable {
     struct Source: Decodable, Identifiable {
         let id, label, message, scope, health: String
         let host, secretLabel: String?
+        let fetchedAt: Int64?
         let fetching: Bool
         let balances: [Balance]
     }
@@ -134,6 +135,8 @@ struct Snapshot: Decodable {
         let header = try decoder.decode(Header.self, from: data)
         guard header.schemaVersion == version else { throw Failure.mismatch(header.schemaVersion) }
         let snapshot = try decoder.decode(Self.self, from: data)
+        let sourceIDs = snapshot.accounts.flatMap(\.sources).map(\.id)
+        guard Set(sourceIDs).count == sourceIDs.count else { throw Failure.invalidReference }
         if let agents = snapshot.dashboard.agentUsage {
             guard !agents.isEmpty, Set(agents.map(\.source)).count == agents.count else {
                 throw Failure.invalidReference
