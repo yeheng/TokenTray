@@ -3,6 +3,7 @@ mod model;
 mod policy;
 mod script;
 mod session;
+mod subscription;
 mod usage;
 
 use model::{Account, Health, MINUTE, Source, VERSION};
@@ -51,7 +52,8 @@ struct BuiltinScript {
 }
 
 struct State {
-    usage: Result<usage::History, Health>,
+    usage: usage::Histories,
+    usage_fetching: bool,
     accounts: Vec<Account>,
     scripts: HashMap<String, BuiltinScript>,
     sessions: HashMap<String, Vec<session::Cookie>>,
@@ -144,7 +146,8 @@ impl State {
             }
         }
         Self {
-            usage: Err(Health::NoData),
+            usage: usage::Histories::new(),
+            usage_fetching: false,
             accounts,
             scripts,
             sessions: HashMap::new(),
@@ -176,7 +179,12 @@ impl Engine {
             return json!({"error":"version_mismatch","expected":VERSION,"received":cmd.schema_version});
         }
         match (cmd.command.as_str(), cmd.source.as_deref()) {
-            ("refresh_codex", None) if key.is_none() => self.refresh_codex(),
+            ("refresh_codex", None) if key.is_none() => self.refresh_local(Some(usage::CODEX_ID)),
+            ("refresh_local", None) if key.is_none() => self.refresh_local(None),
+            ("refresh_local", Some(id)) if key.is_none() => match usage::agent_id(id) {
+                Some(source) => self.refresh_local(Some(source)),
+                None => json!({"error":"invalid_command"}),
+            },
             ("query_credits", None) if key.is_some_and(valid_secret) => {
                 self.refresh_source("credits".into(), key.map(str::to_owned))
             }
@@ -187,34 +195,37 @@ impl Engine {
         }
     }
 
-    fn refresh_codex(&self) -> Value {
+    fn refresh_local(&self, only: Option<&'static str>) -> Value {
         let state = self.state.clone();
+        let quota = only.is_none_or(|id| id == usage::CODEX_ID);
         {
             let mut guard = state.lock().unwrap();
-            let Some(source) = guard.source_mut("codex-rollout") else {
-                return json!({"error":"invalid_command"});
-            };
-            if source.fetching {
+            if guard.usage_fetching {
                 return json!({"status":"busy"});
             }
-            source.fetching = true;
+            guard.usage_fetching = true;
+            if quota && let Some(source) = guard.source_mut(usage::CODEX_ID) {
+                source.fetching = true;
+            }
         }
         let notify = self.notify;
         self.runtime.spawn(async move {
-            let (result, usage) = tokio::task::spawn_blocking(|| {
-                let Some(home) = std::env::home_dir() else {
-                    return (Err(Health::ReadError), Err(Health::ReadError));
-                };
-                let root = home.join(".codex/sessions");
+            let (result, usage) = tokio::task::spawn_blocking(move || {
+                let home = std::env::home_dir();
                 let time = now();
-                (codex::read(&root, time), usage::History::read(&root, time))
+                let result = match home.as_ref() {
+                    Some(home) if quota => codex::read(&home.join(".codex/sessions"), time),
+                    _ => Err(Health::ReadError),
+                };
+                (result, usage::read(home.as_deref(), time, only))
             })
             .await
-            .unwrap_or((Err(Health::ReadError), Err(Health::ReadError)));
+            .unwrap_or_else(|_| (Err(Health::ReadError), usage::read(None, now(), only)));
             {
                 let mut guard = state.lock().unwrap();
-                guard.usage = usage;
-                if let Some(source) = guard.source_mut("codex-rollout") {
+                guard.usage_fetching = false;
+                guard.usage.extend(usage);
+                if quota && let Some(source) = guard.source_mut(usage::CODEX_ID) {
                     source.fetching = false;
                     source.fetched_at = Some(now());
                     source.result = result;
@@ -324,6 +335,18 @@ fn encode_text(text: String) -> *mut c_char {
     CString::new(text).unwrap_or_default().into_raw()
 }
 
+/// # Safety
+/// Pass a NUL-terminated request on a background thread. Free the response with tm_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tm_subscription_json(request: *const c_char) -> *mut c_char {
+    if request.is_null() {
+        return encode(json!({"status":"invalid_command"}));
+    }
+    encode(subscription::handle(
+        unsafe { CStr::from_ptr(request) }.to_bytes(),
+    ))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tm_engine_new() -> *mut Engine {
     let Ok(runtime) = Builder::new_multi_thread()
@@ -354,7 +377,10 @@ pub unsafe extern "C" fn tm_snapshot_json(engine: &Engine) -> *mut c_char {
     let guard = engine.state.lock().unwrap();
     let time = now();
     let mut snapshot = model::snapshot(&guard.accounts, time);
-    snapshot["dashboard"]["token_usage"] = usage::view(&guard.usage, time);
+    let sources = usage::view(&guard.usage, time);
+    snapshot["dashboard"]["token_usage"] = usage::legacy(&sources);
+    snapshot["dashboard"]["agent_usage"] = Value::Array(sources);
+    snapshot["dashboard"]["usage_fetching"] = Value::Bool(guard.usage_fetching);
     encode(snapshot)
 }
 

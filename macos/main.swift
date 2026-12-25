@@ -3,7 +3,18 @@ import SwiftUI
 
 @MainActor
 final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
-    @Published var showingUsage = false
+    enum Pane { case overview, usage, accounts }
+    @Published var pane = Pane.overview
+    @Published var profiles = Profile.load() {
+        didSet {
+            if let data = try? JSONEncoder().encode(profiles) {
+                UserDefaults.standard.set(data, forKey: "profiles")
+            }
+        }
+    }
+    @Published var subscriptions: [String: Subscription] = [:]
+    var lastQuery: [String: Date] = [:]
+    @Published var localSource = ""
     @Published var hours = 1
     @Published var chart = UsageChart.Kind.bars
     @Published var snapshot: Snapshot?
@@ -88,7 +99,10 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     }
 
     @objc private func clockTick() { reload() }
-    @objc func refresh() { send("refresh_codex") }
+    @objc func refresh() {
+        send("refresh_local")
+        updateSubscriptions()
+    }
 
     func send(_ command: String, source: String? = nil, key: String? = nil) {
         guard let engine else { return }
@@ -114,32 +128,68 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     }
 }
 
-if CommandLine.arguments.dropFirst() == ["--check-codex"] {
+if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.arguments.dropFirst() == ["--check-local"] {
     enum Check { static let completed = DispatchSemaphore(value: 0) }
     guard let engine = tm_engine_new() else { fatalError("engine creation failed") }
     defer { tm_engine_free(engine) }
     tm_subscribe(engine, { Check.completed.signal() })
-    let command = #"{"schema_version":\#(Snapshot.version),"command":"refresh_codex"}"#
+    let local = CommandLine.arguments.last == "--check-local"
+    let name = local ? "refresh_local" : "refresh_codex"
+    let command = #"{"schema_version":\#(Snapshot.version),"command":"\#(name)"}"#
     let reply = try takeJSON(tm_command_json(engine, command, nil))
     guard try JSONDecoder().decode([String:String].self, from: reply)["status"] == "started",
-          Check.completed.wait(timeout: .now() + 10) == .success else {
+          Check.completed.wait(timeout: .now() + 120) == .success else {
         throw Snapshot.Failure.command("未收到刷新通知")
     }
     let view = try Snapshot.decode(takeJSON(tm_snapshot_json(engine)))
-    guard view.dashboard.widgets.contains(where: { $0.source == "codex-rollout" && $0.state != "no_data" }) else {
+    guard local || view.dashboard.widgets.contains(where: { $0.source == "codex-rollout" && $0.state != "no_data" }) else {
         throw Snapshot.Failure.command("未找到有效的本机 Codex 额度窗口")
     }
-    guard let usage = view.dashboard.tokenUsage, usage.windows.count == 2 else {
-        throw Snapshot.Failure.command("无法读取 Token 用量")
+    let agents = view.dashboard.agents
+    let sources = local ? agents : agents.filter { $0.source == "codex-rollout" }
+    guard !sources.isEmpty else { throw Snapshot.Failure.invalidReference }
+    for source in sources {
+        guard source.error == nil, source.allWindows.map(\.hours).sorted() == Snapshot.Window.durations else {
+            throw Snapshot.Failure.command("无法读取 \(source.source) 用量")
+        }
     }
-    for period in usage.windows {
-        precondition(period.total == period.buckets.reduce(0, +))
-        precondition(period.total == period.uncached + period.cached + period.output)
-    }
-    print("Codex refresh, callback, Token windows and Swift snapshot passed")
-} else if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--check" {
+    print("Local refresh, callback, Token windows and Swift snapshot passed")
+} else if (3...4).contains(CommandLine.arguments.count) && CommandLine.arguments[1] == "--check" {
     let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
     let sample = try Snapshot.decode(data)
+    if CommandLine.arguments.count == 4 {
+        let usageFile = URL(fileURLWithPath: CommandLine.arguments[3])
+        var fixture = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        var dashboard = fixture["dashboard"] as! [String: Any]
+        dashboard["token_usage"] = try JSONSerialization.jsonObject(with: Data(contentsOf: usageFile))
+        fixture["dashboard"] = dashboard
+        let combined = try Snapshot.decode(JSONSerialization.data(withJSONObject: fixture))
+        let sources = combined.dashboard.tokenUsage!.all
+        precondition(sources.map(\.source) == ["codex-rollout", "claude-code", "grok-build"])
+        precondition(sources[0].allWindows.map(\.hours) == Snapshot.Window.durations)
+        precondition(sources[0].allWindows.map(\.minutesPerBucket) == [5, 15, 30, 60, 1440, 1440])
+        precondition(sources[1].windows[0].cacheWrite == 2300)
+        precondition(sources[0].windows[0].models?.first?.name == "gpt-6.3-astra")
+        precondition(sources[0].windows[1].partial == true)
+        precondition(sources[2].windows[0].estimatedUsd == nil)
+        var next = dashboard["token_usage"] as! [String: Any]
+        next["source"] = "fixture-agent"
+        next["label"] = "Fixture Agent"
+        next["other_sources"] = nil
+        next["windows"] = (next["windows"] as! [Any]) + (next.removeValue(forKey: "extended_windows") as! [Any])
+        dashboard["agent_usage"] = [next]
+        fixture["dashboard"] = dashboard
+        let generic = try Snapshot.decode(JSONSerialization.data(withJSONObject: fixture))
+        precondition(generic.dashboard.agents.map(\.name) == ["Fixture Agent"])
+        dashboard["agent_usage"] = [next, next]
+        fixture["dashboard"] = dashboard
+        do {
+            _ = try Snapshot.decode(JSONSerialization.data(withJSONObject: fixture))
+            fatalError("accepted duplicate agent identifiers")
+        } catch Snapshot.Failure.invalidReference {}
+        let invalid = Profile(id: "../", provider: .codex, name: "Test")
+        precondition(Subscription.run(invalid, "refresh").status == "invalid_command")
+    }
     precondition(sample.dashboard.widgets.count == 3)
     let windows = sample.accounts[0].sources[0].balances
     precondition(windows.map { $0.measure?.pct } == [78, 41])

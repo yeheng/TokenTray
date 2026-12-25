@@ -22,7 +22,21 @@
       "uncached": 13000,
       "cached": 20100,
       "output": 4950,
-      "observed_at": 1735689600000
+      "observed_at": 1735689600000,
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "tokens": 28050,
+          "estimated_usd": "0.2416400000"
+        },
+        {
+          "name": "gpt-5.4",
+          "tokens": 10000,
+          "estimated_usd": "0.0290000000"
+        }
+      ],
+      "partial": false,
+      "estimated_usd": "0.2706400000"
     },
     {
       "hours": 3,
@@ -44,7 +58,365 @@
       "uncached": 22000,
       "cached": 44300,
       "output": 6050,
-      "observed_at": 1735689600000
+      "observed_at": 1735689600000,
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "tokens": 55000,
+          "estimated_usd": "0.3332000000"
+        },
+        {
+          "name": "gpt-5.4",
+          "tokens": 15000,
+          "estimated_usd": "0.0450000000"
+        },
+        {
+          "name": "unknown",
+          "tokens": 2350,
+          "estimated_usd": null
+        }
+      ],
+      "partial": true,
+      "estimated_usd": "0.3782000000"
+    }
+  ],
+  "other_sources": [
+    {
+      "source": "claude-code",
+      "fetched_at": 1735689660000,
+      "windows": [
+        {
+          "hours": 1,
+          "total": 19000,
+          "buckets": [
+            0,
+            1000,
+            900,
+            2800,
+            4000,
+            900,
+            750,
+            700,
+            3700,
+            1350,
+            2100,
+            800
+          ],
+          "uncached": 2400,
+          "cached": 11400,
+          "cache_write": 2300,
+          "output": 2900,
+          "observed_at": 1735689600000,
+          "models": [
+            {
+              "name": "claude-sonnet-5-5",
+              "tokens": 19000,
+              "estimated_usd": "0.0406900000"
+            }
+          ],
+          "partial": false,
+          "estimated_usd": "0.0406900000"
+        },
+        {
+          "hours": 3,
+          "total": 19000,
+          "buckets": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1900,
+            7700,
+            5150,
+            4250
+          ],
+          "uncached": 2400,
+          "cached": 11400,
+          "cache_write": 2300,
+          "output": 2900,
+          "observed_at": 1735689600000,
+          "models": [
+            {
+              "name": "claude-sonnet-5-5",
+              "tokens": 19000,
+              "estimated_usd": "0.0406900000"
+            }
+          ],
+          "partial": false,
+          "estimated_usd": "0.0406900000"
+        }
+      ]
+    },
+    {
+      "source": "grok-build",
+      "fetched_at": 1735689660000,
+      "windows": [
+        {
+          "hours": 1,
+          "total": 8900,
+          "buckets": [
+            0,
+            0,
+            2000,
+            1250,
+            0,
+            0,
+            700,
+            1100,
+            0,
+            1450,
+            1900,
+            500
+          ],
+          "uncached": 3800,
+          "cached": 3900,
+          "cache_write": 0,
+          "output": 1200,
+          "observed_at": 1735689600000,
+          "models": [
+            {
+              "name": "grok-build",
+              "tokens": 8900,
+              "estimated_usd": null
+            }
+          ],
+          "partial": true,
+          "estimated_usd": null
+        },
+        {
+          "hours": 3,
+          "total": 8900,
+          "buckets": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2000,
+            1250,
+            1800,
+            3850
+          ],
+          "uncached": 3800,
+          "cached": 3900,
+          "cache_write": 0,
+          "output": 1200,
+          "observed_at": 1735689600000,
+          "models": [
+            {
+              "name": "grok-build",
+              "tokens": 8900,
+              "estimated_usd": null
+            }
+          ],
+          "partial": true,
+          "estimated_usd": null
+        }
+      ]
+    }
+  ],
+  "extended_windows": [
+    {
+      "hours": 7,
+      "total": 100550,
+      "buckets": [
+        4200,
+        0,
+        500,
+        8400,
+        7200,
+        3400,
+        0,
+        4500,
+        4900,
+        1300,
+        12300,
+        15800,
+        17350,
+        20700
+      ],
+      "uncached": 50200,
+      "cached": 44300,
+      "output": 6050,
+      "observed_at": 1735689600000,
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "tokens": 83200,
+          "estimated_usd": "0.5588000000"
+        },
+        {
+          "name": "gpt-5.4",
+          "tokens": 15000,
+          "estimated_usd": "0.0450000000"
+        },
+        {
+          "name": "unknown",
+          "tokens": 2350,
+          "estimated_usd": null
+        }
+      ],
+      "partial": true,
+      "estimated_usd": "0.6038000000",
+      "first_observed_at": 1735664520000
+    },
+    {
+      "hours": 24,
+      "total": 162730,
+      "buckets": [
+        1250,
+        2800,
+        0,
+        0,
+        4900,
+        7500,
+        15800,
+        0,
+        12000,
+        14700,
+        0,
+        3230,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4200,
+        8900,
+        10600,
+        4500,
+        6200,
+        28100,
+        38050
+      ],
+      "uncached": 112380,
+      "cached": 44300,
+      "output": 6050,
+      "observed_at": 1735689600000,
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "tokens": 145380,
+          "estimated_usd": "1.0562400000"
+        },
+        {
+          "name": "gpt-5.4",
+          "tokens": 15000,
+          "estimated_usd": "0.0450000000"
+        },
+        {
+          "name": "unknown",
+          "tokens": 2350,
+          "estimated_usd": null
+        }
+      ],
+      "partial": true,
+      "estimated_usd": "1.1012400000",
+      "first_observed_at": 1735603320000
+    },
+    {
+      "hours": 168,
+      "total": 706010,
+      "buckets": [
+        84000,
+        54230,
+        0,
+        112050,
+        245600,
+        47400,
+        162730
+      ],
+      "uncached": 655660,
+      "cached": 44300,
+      "output": 6050,
+      "observed_at": 1735689600000,
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "tokens": 688660,
+          "estimated_usd": "5.4024800000"
+        },
+        {
+          "name": "gpt-5.4",
+          "tokens": 15000,
+          "estimated_usd": "0.0450000000"
+        },
+        {
+          "name": "unknown",
+          "tokens": 2350,
+          "estimated_usd": null
+        }
+      ],
+      "partial": true,
+      "estimated_usd": "5.4474800000",
+      "first_observed_at": 1735084920000
+    },
+    {
+      "hours": 720,
+      "total": 2410210,
+      "buckets": [
+        144300,
+        56000,
+        78900,
+        0,
+        12000,
+        45000,
+        162500,
+        38500,
+        32000,
+        120400,
+        202800,
+        0,
+        40000,
+        23500,
+        68500,
+        72000,
+        130000,
+        178000,
+        0,
+        0,
+        63700,
+        104000,
+        132100,
+        84000,
+        54230,
+        0,
+        112050,
+        245600,
+        47400,
+        162730
+      ],
+      "uncached": 2359860,
+      "cached": 44300,
+      "output": 6050,
+      "observed_at": 1735689600000,
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "tokens": 2392860,
+          "estimated_usd": "19.0360800000"
+        },
+        {
+          "name": "gpt-5.4",
+          "tokens": 15000,
+          "estimated_usd": "0.0450000000"
+        },
+        {
+          "name": "unknown",
+          "tokens": 2350,
+          "estimated_usd": null
+        }
+      ],
+      "partial": true,
+      "estimated_usd": "19.0810800000",
+      "first_observed_at": 1733097720000
     }
   ]
 }

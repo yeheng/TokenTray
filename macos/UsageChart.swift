@@ -3,7 +3,7 @@ import SwiftUI
 
 struct UsageChart: View {
     enum Kind: String, CaseIterable {
-        case bars = "柱状图", line = "折线图", pie = "饼图"
+        case bars = "柱状图", line = "折线图", pie = "饼图", models = "模型"
     }
 
     @ObservedObject var tray: Tray
@@ -14,22 +14,28 @@ struct UsageChart: View {
 
     private var colors: [Color] {
         scheme == .dark
-            ? [Color(red: 0.45, green: 0.68, blue: 1), .mint, .orange]
-            : [Color(red: 0.14, green: 0.37, blue: 0.78), .teal, .orange]
+            ? [Color(red: 0.45, green: 0.68, blue: 1), .mint, .orange, .purple]
+            : [Color(red: 0.14, green: 0.37, blue: 0.78), .teal, .orange, .purple]
     }
 
-    private func time(_ edge: Int) -> String {
-        let end = Double(snapshot.generatedAt) / 1000
-        let date = Date(timeIntervalSince1970: end - Double((12 - edge) * tray.hours * 300))
-        return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    private func day(_ date: Date) -> String {
+        date.formatted(.dateTime.month(.twoDigits).day(.twoDigits))
     }
-
-    private func interval(_ i: Int) -> String { "\(time(i)) – \(time(i + 1))" }
 
     private func timeline(_ window: Snapshot.Window) -> some View {
+        let end = Double(snapshot.generatedAt) / 1000
+        let count = window.buckets.count
+        func time(_ edge: Int, detail: Bool = false) -> String {
+            let seconds = Double((count - edge) * window.minutesPerBucket * 60)
+            let date = Date(timeIntervalSince1970: end - seconds)
+            let clock = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            if window.hours > 24 && !detail { return day(date) }
+            return window.hours >= 24 ? day(date) + " " + clock : clock
+        }
+        func interval(_ i: Int) -> String { "\(time(i, detail: true)) – \(time(i + 1, detail: true))" }
         let values = window.buckets
         let peak = values.indices.max(by: { values[$0] < values[$1] }) ?? 0
-        let focus = highlighted ?? peak
+        let focus = min(highlighted ?? peak, count - 1)
         return VStack(spacing: 8) {
             Chart(values.indices, id: \.self) { i in
                 let x = PlottableValue.value("时段", Double(i) + 0.5)
@@ -45,7 +51,7 @@ struct UsageChart: View {
                     PointMark(x: x, y: value).foregroundStyle(colors[0]).symbolSize(i == focus ? 58 : 14)
                 }
             }
-            .chartXScale(domain: 0...12, range: .plotDimension(padding: 0))
+            .chartXScale(domain: 0...Double(count), range: .plotDimension(padding: 0))
             .chartYScale(domain: 0...Double(values[peak]))
             .chartXAxis(.hidden)
             .chartYAxis {
@@ -63,7 +69,7 @@ struct UsageChart: View {
                     let plot = geo[proxy.plotAreaFrame]
                     Color.clear.contentShape(Rectangle()).onContinuousHover { phase in
                         if case .active(let point) = phase, plot.contains(point) {
-                            highlighted = min(Int((point.x - plot.minX) * 12 / plot.width), 11)
+                            highlighted = min(Int((point.x - plot.minX) * CGFloat(count) / plot.width), count - 1)
                         } else {
                             highlighted = nil
                         }
@@ -74,7 +80,7 @@ struct UsageChart: View {
             .onMoveCommand { direction in
                 switch direction {
                 case .left: highlighted = max(0, focus - 1)
-                case .right: highlighted = min(11, focus + 1)
+                case .right: highlighted = min(count - 1, focus + 1)
                 default: break
                 }
             }
@@ -86,13 +92,15 @@ struct UsageChart: View {
             HStack {
                 Text(time(0))
                 Spacer()
-                Text(time(6))
-                Spacer()
-                Text(time(12))
+                if count.isMultiple(of: 2) && window.hours != 24 {
+                    Text(time(count / 2))
+                    Spacer()
+                }
+                Text(time(count))
             }.font(.caption).foregroundStyle(muted).padding(.leading, 28)
             HStack {
                 Text(highlighted == nil ? "峰值" : "时段").foregroundStyle(muted)
-                Text(interval(focus))
+                Text(interval(focus)).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer()
                 Text(values[focus].formatted()).fontWeight(.semibold)
             }.font(.callout)
@@ -100,8 +108,9 @@ struct UsageChart: View {
     }
 
     private func composition(_ window: Snapshot.Window) -> some View {
-        let parts = [window.uncached, window.cached, window.output]
-        let labels = ["未缓存输入", "缓存输入", "输出"]
+        let write = window.cacheWrite ?? 0
+        let parts = [window.uncached, window.cached, window.output] + (write > 0 ? [write] : [])
+        let labels = ["未缓存输入", "缓存读取", "输出", "缓存写入"]
         let shares = parts.map { Double($0) / Double(window.total) }
         return HStack(spacing: 18) {
             Canvas { context, size in
@@ -119,7 +128,7 @@ struct UsageChart: View {
                     start = end
                 }
             }.frame(width: 112, height: 112).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: write > 0 ? 4 : 10) {
                 ForEach(parts.indices, id: \.self) { i in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
@@ -135,22 +144,68 @@ struct UsageChart: View {
         }.monospacedDigit()
     }
 
+    private func price(_ value: String?) -> String {
+        guard let value, let amount = Decimal(string: value) else { return "未计价" }
+        if amount > 0 && amount < 0.0001 { return "<$0.0001" }
+        return "$" + amount.formatted(.number.precision(.fractionLength(2...4)))
+    }
+
+    private func models(_ window: Snapshot.Window) -> some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text(window.partial == true && window.estimatedUsd != nil ? "已计价部分" : "预估费用")
+                Spacer()
+                Text(price(window.estimatedUsd)).font(.headline)
+            }
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(window.models ?? [], id: \.name) { model in
+                        let share = Double(model.tokens) / Double(window.total)
+                        VStack(spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(model.name == "unknown" ? "未知模型" : model.name)
+                                    .lineLimit(1).truncationMode(.middle).help(model.name)
+                                Spacer(minLength: 0)
+                                Text(model.tokens.formatted()).foregroundStyle(muted)
+                                Text(share, format: .percent.precision(.fractionLength(1)))
+                                if window.estimatedUsd != nil {
+                                    Text(price(model.estimatedUsd)).frame(minWidth: 62, alignment: .trailing)
+                                }
+                            }.font(.callout)
+                            ProgressView(value: share).tint(colors[0]).accessibilityHidden(true)
+                        }.accessibilityElement(children: .combine)
+                    }
+                }
+            }
+        }.monospacedDigit()
+    }
+
     var body: some View {
-        let usage = snapshot.dashboard.tokenUsage
-        let window = usage?.windows.first { $0.hours == tray.hours }
-        let source = snapshot.accounts.flatMap(\.sources).first { $0.id == "codex-rollout" }
+        let sources = snapshot.dashboard.agents
+        let usage = sources.first { $0.source == tray.localSource } ?? sources.first
+        let periods = usage?.allWindows.count == 2 ? [1, 3] : Snapshot.Window.durations
+        let window = usage?.allWindows.first { $0.hours == tray.hours }
+        let fetching = snapshot.dashboard.usageFetching ?? false
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(source?.label ?? "Codex · 本机日志", systemImage: "terminal").font(.headline)
-                Spacer()
-                if source?.fetching == true { ProgressView().controlSize(.small) }
+                Picker("本机日志", selection: Binding(get: { usage?.source ?? tray.localSource }, set: { tray.localSource = $0 })) {
+                    ForEach(sources, id: \.source) { item in
+                        Text(item.name).tag(item.source)
+                    }
+                }.pickerStyle(.menu).labelsHidden().frame(width: 132)
+                Spacer(minLength: 2)
+                if fetching { ProgressView().controlSize(.small) }
                 Picker("最近", selection: $tray.hours) {
-                    Text("1 小时").tag(1)
-                    Text("3 小时").tag(3)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 138)
+                    ForEach(periods, id: \.self) { hours in
+                        Text(Snapshot.Window.label(hours)).tag(hours)
+                    }
+                }.pickerStyle(.menu).labelsHidden().frame(width: 138)
             }
             HStack(alignment: .firstTextBaseline) {
-                Text("最近 \(tray.hours) 小时").foregroundStyle(muted)
+                if let window, window.total > 0 {
+                    Text(window.average).font(.callout).foregroundStyle(muted).lineLimit(1).minimumScaleFactor(0.8)
+                        .help("按完整时段计算平均 Token 数，包含无记录的时段")
+                } else { Text("本机用量").foregroundStyle(muted) }
                 Spacer()
                 if let window, window.total > 0 {
                     Text(window.total.formatted()).font(.title2.weight(.semibold)).monospacedDigit()
@@ -162,14 +217,15 @@ struct UsageChart: View {
                     ForEach(Kind.allCases, id: \.self) { kind in Text(kind.rawValue).tag(kind) }
                 }.pickerStyle(.segmented).labelsHidden()
                 Spacer(minLength: 4)
-                Text(tray.chart == .pie ? "按类型" : "每 \(tray.hours * 5) 分钟")
+                Text(tray.chart == .models ? "按用量" : tray.chart == .pie ? "按类型" : window?.bucketLabel ?? "")
                     .font(.callout).foregroundStyle(muted)
             }
             Group {
                 if let window, window.total > 0 {
-                    if tray.chart == .pie { composition(window) }
+                    if tray.chart == .models { models(window) }
+                    else if tray.chart == .pie { composition(window) }
                     else { timeline(window) }
-                } else if source?.fetching == true {
+                } else if fetching {
                     ProgressView("读取本机记录…").controlSize(.small)
                 } else {
                     let error = usage?.error
@@ -182,21 +238,33 @@ struct UsageChart: View {
             Divider().overlay(border)
             HStack {
                 if let window, window.total > 0 {
-                    Text(tray.chart == .pie ? "输入与输出构成" : "悬停或用方向键查看")
-                } else if source?.fetching != true {
+                    if tray.chart == .models {
+                        Text("费用估算 · 非账单").help("优先采用日志费用，缺失时按已知 API 单价估算")
+                    } else if tray.chart == .pie && window.total > window.output {
+                        let hit = Double(window.cached) / Double(window.total - window.output)
+                        Text("缓存命中率 \(hit, format: .percent.precision(.fractionLength(1)))")
+                    } else {
+                        Text(tray.chart == .pie ? "输入与输出构成" : "悬停或用方向键查看")
+                    }
+                } else if !fetching {
                     switch usage?.error {
-                    case "read_error": Text("检查 ~/.codex/sessions 的读取权限后刷新")
+                    case "read_error": Text("检查本机日志和缓存目录的访问权限后刷新")
                     case "schema_changed": Text("请检查 TokenTray 是否有兼容当前日志的更新")
-                    default: Text("使用 Codex 后可刷新本机记录")
+                    default: Text("使用 \(usage?.name ?? "对应工具") 后可刷新本机记录")
                     }
                 }
                 Spacer()
                 if let stamp = window?.observedAt {
-                    Text("末次记录 \(Date(timeIntervalSince1970: Double(stamp) / 1000), style: .time)")
+                    let last = Date(timeIntervalSince1970: Double(stamp) / 1000)
+                    if tray.hours > 24, let first = window?.firstObservedAt {
+                        Text("记录 \(day(Date(timeIntervalSince1970: Double(first) / 1000))) – \(day(last))")
+                            .help("时段内首末记录日期，部分日期可能没有日志")
+                    } else { Text("末次记录 \(last, style: .time)") }
                 }
             }.font(.callout).foregroundStyle(muted)
         }
         .padding(.vertical, 14)
+        .onChange(of: tray.localSource) { _ in highlighted = nil }
         .onChange(of: tray.hours) { _ in highlighted = nil }
         .onChange(of: tray.chart) { _ in highlighted = nil }
     }

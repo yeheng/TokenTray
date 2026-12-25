@@ -356,7 +356,7 @@ show = "remaining"
 - **周期**：额度窗口 90s；余额 5min；组织级用量/成本 15min；本地文件 30s（先比 mtime）。
 - **Anthropic Analytics 例外**：官方数据通常延迟 4 小时内、最长 24 小时，周期放宽到 1h，`observed_at` 取响应里的 `data_refreshed_at`，`stale_after_ms` 设为 24 小时。金额是**以美分计的字符串**；默认每页只有 20 行，取 `limit=1000`，仍有 `has_more` 就报错，不显示不完整的合计。
 - **退避**：`Retry-After` 优先，否则指数退避 + 抖动，单源上限 30min。参考事实：社区轮询 Claude 未文档化接口出现过连续 111 次 429 [S]。
-- **存储**：M0 只驻留内存，启动重读。需要离线恢复时，SQLite 以 `(account_id, source_id, balance_id, observed_at)` 去重，保留最近有效观测及前一条。写入完整来源身份、版本、作用域、读取与观测时间、窗口身份、重置时间、measure、可信度和校验结果。失效标记与更新同事务保存，重启时校验配置和来源版本并重算状态，不复用缓存文案。暂不做 90 天历史和降采样。
+- **订阅额度与余额存储**：目前只驻留内存，启动重读。需要离线恢复时，SQLite 以 `(account_id, source_id, balance_id, observed_at)` 去重，保留最近有效观测及前一条。写入完整来源身份、版本、作用域、读取与观测时间、窗口身份、重置时间、measure、可信度和校验结果。失效标记与更新同事务保存，重启时校验配置和来源版本并重算状态，不复用缓存文案。暂不做 90 天历史和降采样。
 - **凭证**：M0 仅按次查询，密钥用完即弃，不保存。M1 引入 Keychain（macOS）。core 通过 `secret_get(ref)` / `secret_set(ref, value)` / `session_set` 回调在请求时取回，用完即弃。配置、SQLite、日志、快照里都没有凭证。
 - **Admin key 权限过大**：接入文案要求最小权限；UI 标「组织级」。是否有只读变体需核实（见 §13）。
 
@@ -430,12 +430,59 @@ show = "remaining"
 
 在安装 Rust 和 Xcode 命令行工具的 macOS 上运行 `make run`，或直接打开构建产物 `target/TokenTray.app`。应用仅出现在菜单栏。本地构建使用临时签名，尚未公证。
 
-- 每 30 秒和唤醒时刷新 Codex，点击刷新按钮也只读本机。按修改时间选取最近 12 个 rollout，每个最多读取末尾 2 MiB。取各文件最后一个包含默认额度组的事件，再按观测时间选最新一条。只识别 300 / 10080 分钟的窗口。超过一小时标陈旧，重置后隐藏数值。很长的非额度事件可能把有效记录挤出扫描范围。
-- 本机记录不区分登录账号。「用量」展示最近 1 或 3 小时的 Codex 本机 Token 增量，切换图表不会联网。
+- 每 30 秒和唤醒时刷新本机记录。「概览」和「用量」中的刷新按钮只读本机。按修改时间选取最近 12 个 rollout，每个最多读取末尾 2 MiB。取各文件最后一个包含默认额度组的事件，再按观测时间选最新一条。只识别 300 / 10080 分钟的窗口。超过一小时标陈旧，重置后隐藏数值。很长的非额度事件可能把有效记录挤出扫描范围。
+- 本机记录不区分登录账号。「用量」可选择 Codex、Claude Code、Grok Build、Pi 或 ZCode，查看最近 1、3、7、24 小时或 7、30 天的本机 Token 增量。各平台分别展示，不跨平台加总。切换图表不会联网。
 - 「概览」按来源输入密钥，点击「查询」或按回车触发 `refresh_source`。OpenRouter、DeepSeek、SiliconFlow、Moonshot、MiniMax M Plan、GLM Coding Plan、Kimi Coding 共用 QuickJS 请求和解析流程。Rust 校验每步的 HTTPS 目标、方法和路径，向 Authorization 注入密钥，再用 reqwest 发送请求。提交时清空该来源的输入，关闭面板清空全部输入。OpenRouter 仅应使用 Billing 只读管理密钥，客户端无法核实实际权限。旧命令 `query_credits` 仍映射到 `credits`。
-- 当前仅加载内置脚本。Cursor 脚本可用模拟 Cookie 测试，菜单栏尚无登录入口。用户脚本和持久化授权仍在规划中。
+- 当前仅加载内置脚本。Cursor 脚本可用模拟 Cookie 测试，尚无 Cursor 登录入口。用户脚本和持久化授权仍在规划中。
 - `make test` 构建应用并执行离线测试。已有有效本机额度记录时，可运行 `target/TokenTray.app/Contents/MacOS/TokenTray --check-codex` 检查从读取、异步回调到 Swift 解码的完整路径，结果不打印个人用量。
 - 额度用细条辅助显示已用比例，超额时保留真实百分比，窗口重置后隐藏细条。相同来源的时间文案一致时只显示一次。
+
+### 本机 Token 统计（P0）
+
+菜单栏启动、每 30 秒、唤醒和「概览」手动刷新时发送 `refresh_local`，读取所有已注册的 agent。「用量」手动刷新时只查询选中的来源，其余来源保留上次结果。原有 `refresh_codex` 只读取 Codex。
+
+#### 通用统计接口
+
+- `tm_command_json` 接受 `{"schema_version":4,"command":"refresh_local","source":"pi"}`。省略 `source` 刷新全部，给定来源时只接受注册表中的 ID。调用方不能传入日志路径、SQL、密钥或命令。刷新异步执行，收到回调后用 `tm_snapshot_json` 读取结果。
+- `dashboard.agent_usage` 按注册顺序返回来源数组，每项包含 `source`、`label` 和 `windows`。成功时带 `fetched_at`，窗口按 1、3、7、24、168、720 小时排列。缺少记录时对应窗口总量为 0。读取失败只为该来源返回 `error` 和空数组。`dashboard.usage_fetching` 表示本机统计正在刷新。旧版 `dashboard.token_usage` 保留原有三来源结构。
+- 在 `src/usage/agents.rs` 的 `AGENTS` 注册唯一 ID、显示名和读取器。`Reader::Jsonl` 声明根目录、文件和行筛选、事件解析以及是否用完整记录替换部分记录。滚动扫描、去重和增量缓存由 `store.rs` 共用。`Reader::Direct` 从已有的结构化统计库读取独立样本，自行确保唯一性。两条路径都按毫秒时间、模型、四类互斥 Token 计数和可选费用汇总。菜单、图表、六档统计和估价逻辑共用同一份结果。
+- `target/TokenTray.app/Contents/MacOS/TokenTray --check-local` 检查所有注册来源的刷新、回调和窗口解码。
+
+| 来源 | 默认路径 | 计数规则 |
+|---|---|---|
+| Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl` | 去掉重复快照，优先使用 `last_token_usage`，缺失时只计算超过此前累计最高值的增量。分叉先按截止序号、再按子线程创建时间排除继承记录。 |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | 按 assistant 消息 ID 去重，完成记录优先，其次取输出较大的记录。缓存读取和写入单列。 |
+| Grok Build | `~/.grok/{sessions,archived_sessions}/**/updates.jsonl` | 每条 `turn_completed` 按会话和 prompt ID 计一次，缺少 ID 时使用文件偏移。优先合计各模型明细，缺失时取整轮总量。 |
+| Pi | `~/.pi/agent/sessions/**/*.jsonl` | 读取 assistant 的 `message.usage`。按提供商与响应 ID 去重，缺响应 ID 时使用记录 ID 和时间。输入、读缓存、写缓存和输出分列，校验 `totalTokens`。 |
+| ZCode | `~/.zcode/cli/db/db.sqlite` | 只读查询 `model_usage`，按 `completed_at` 筛选，基于 `computed_total_tokens` 核对输入中的缓存，不叠加 `turn_usage` 或内嵌 agent 日志。 |
+
+- 窗口从当前时刻向前滚动，左开右闭。1、3、7 小时分别按 5、15、30 分钟分段，24 小时按小时分段，7、30 天按连续 24 小时分段。总量为未缓存输入、缓存读取、缓存写入和输出之和。缓存命中率为缓存读取占全部输入的比例。推理 Token 已包含在输出里。
+- 平均速率按所选时段的总时长计算，包含无记录时段。1、3 小时显示每分钟均值，7、24 小时显示每小时均值，7、30 天显示日均值和首末记录日期。日志缺失会低估总量与平均速率。
+- 统计缓存位于 `~/Library/Caches/TokenTray/usage-v1.sqlite3`。只存来源、摘要标识、规范化模型名、计数、日志费用、时间和扫描进度。升级时重建派生缓存。每个来源单独提交事务，按字节偏移续读，校验已读尾部摘要。截断或摘要变化时重建该文件的统计。升级后首次从现存日志回填，刷新时清理超过 30 天的事件，退出后删除缓存可在下次启动时重建。
+- 使用默认目录下的普通 JSONL 文件和 ZCode 用量库，不跟随符号链接。JSONL 按文件增量扫描，ZCode 只查询时间戳、模型名和计数字段。单行读取上限 2 MiB，未换行的末条等待下次扫描。超长行、压缩文件、缺失的日志或分叉标识可能导致统计不完整。未将 CLI 的本机用量映射到订阅账号或折算为额度百分比。
+
+### 账号与订阅额度（P1）
+
+在「账号」选择平台、填写备注，点登录后在浏览器完成官方 CLI 授权。可重复添加同平台账号，备注用于区分账号。每个账号独立显示已用百分比、重置时间和连接状态。登录成功立即查询，勾选自动查询的账号每 5 分钟刷新一次，也可以单独刷新或点面板右上角刷新全部已连接账号。自动查询可在账号菜单中暂停。
+
+| 平台 | 独立配置 | 额度来源 |
+|---|---|---|
+| Codex | `CODEX_HOME` | [App Server](https://developers.openai.com/codex/app-server/) 的 `account/read` 和 `account/rateLimits/read`，按窗口时长标注，只接受默认 Codex 额度组。 |
+| Claude Code | `CLAUDE_CONFIG_DIR` | [CLI 登录状态](https://code.claude.com/docs/en/cli-reference) 和 [`/usage`](https://code.claude.com/docs/en/commands)。按账号目录读取 `.claude.json` 中的 `cachedUsageUtilization`，核对账号 UUID，拒绝超过 5 分钟的缓存。该字段依赖 CLI 版本。 |
+| Grok Build | `GROK_HOME` | 通过 [ACP 标准输入输出](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/15-agent-mode.md) 调用 [billing 扩展](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/extensions/billing.rs)，优先读取当前周期的用量百分比，兼容旧版已用与月限额。 |
+
+- macOS 在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.bun/bin` 中查找 CLI。后台调用 `tm_subscription_json`，只接受固定平台、32 位十六进制 ID 和登录、查询、退出操作。每个账号使用独立的 `HOME` 和配置目录，位于 `~/Library/Application Support/TokenTray/Accounts/`。CLI 负责凭证存储与续期，应用偏好只保存 ID、平台、备注、登录标记和自动刷新选项。
+- 同一账号一次只执行一个操作。请求失败时隐藏旧值，失效时暂停自动查询并显示重新登录。移除已连接账号时先调用对应 CLI 退出，失败会保留账号。成功后保留 CLI 配置目录，不删除本机原有配置或日志。
+- `make test` 使用临时目录和模拟 CLI。若已在默认目录登录 Codex 和 Claude，可运行 `MACOSX_DEPLOYMENT_TARGET=13.0 cargo test --locked subscription::tests::live_ -- --ignored`，通过现有会话联网查询额度。测试不执行登录或退出，不将默认账号添加到面板。Claude Code 在 macOS 上识别登录态需要保留 `USER` 环境变量。
+- 首次浏览器授权与回调仍需单独验证。P3 的 Playwright 登录暂缓。
+
+### 模型分布与费用估算（P2）
+
+「用量 → 模型」按所选平台、时段的 Token 数降序展示模型、占比和美元估算。模型来自 Codex 的回合上下文或线程设置、Claude 的消息模型、Grok 的模型明细、Pi 的 assistant 模型和 ZCode 的请求模型。无法确认时归入未知模型。v4 窗口新增可选 `models`、`estimated_usd` 和 `partial` 字段。费用按请求用整数累计，快照以十进制字符串传递。缺价时保留 Token，标记未计价，总额只含明细完整的模型。
+
+- `src/usage/pricing.rs` 内置部分 [OpenAI](https://developers.openai.com/api/docs/pricing) 和 [Claude](https://platform.claude.com/docs/en/about-claude/pricing) 标准 API 单价，核对日期为 2026-12-25。按未缓存输入、缓存读写、输出分别计价。支持长上下文定价的模型按单次输入量选档。Codex 写入按 30 分钟档，Claude 区分 5 分钟与 1 小时写入。未计服务等级、工具、折扣或订阅费，估算只供比较。
+- Pi 优先使用 `usage.cost.total`，只有标记为提供商实报时才接受零费用。缺失或未知价格的 Pi、ZCode 模型显示未计价。
+- Grok 使用 [CLI 报告的完整费用](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/extensions/notification.rs) `costUsdTicks`。模型明细和整轮总额只取一层，缺失或不完整时不计价。
 
 ### 计划与验收
 

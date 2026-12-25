@@ -124,7 +124,9 @@ struct Panel: View {
             if let message = tray.problem {
                 Label(message, systemImage: "exclamationmark.circle").foregroundStyle(danger).padding(.top, 12)
             }
-            if let snapshot = tray.snapshot, tray.showingUsage {
+            if tray.pane == .accounts {
+                Accounts(tray: tray, muted: muted)
+            } else if let snapshot = tray.snapshot, tray.pane == .usage {
                 UsageChart(tray: tray, snapshot: snapshot, muted: muted, border: border)
             } else if let snapshot = tray.snapshot {
                 ForEach(snapshot.accounts) { account in
@@ -146,16 +148,23 @@ struct Panel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label("TokenTray", systemImage: "chart.bar.xaxis").font(.title3.weight(.semibold))
+                Text("TokenTray").font(.headline)
                 Spacer()
-                Picker("面板", selection: $tray.showingUsage) {
-                    Text("概览").tag(false)
-                    Text("用量").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 124)
-                Button { tray.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel("刷新本机记录")
+                Picker("面板", selection: $tray.pane) {
+                    Text("概览").tag(Tray.Pane.overview)
+                    Text("用量").tag(Tray.Pane.usage)
+                    Text("账号").tag(Tray.Pane.accounts)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 174)
+                Button {
+                    if tray.pane == .accounts { tray.updateSubscriptions(force: true) }
+                    else if tray.pane == .usage, let agents = tray.snapshot?.dashboard.agents {
+                        let source = agents.first { $0.source == tray.localSource } ?? agents.first
+                        tray.send("refresh_local", source: source?.source)
+                    } else { tray.send("refresh_local") }
+                } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel(tray.pane == .accounts ? "刷新订阅额度" : "刷新本机记录")
                     .keyboardShortcut("r", modifiers: [])
-                    .help("刷新本机记录 (R)")
+                    .help(tray.pane == .accounts ? "刷新订阅额度 (R)" : "刷新本机记录 (R)")
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             Divider().overlay(border)
@@ -166,7 +175,7 @@ struct Panel: View {
             .background(tone(0xFFFFFF, 0x1B2336))
             Divider().overlay(border)
             HStack {
-                Text("本机记录不区分登录账号").font(.callout).foregroundStyle(muted)
+                Text(tray.pane == .accounts ? "订阅额度由官方 CLI 提供" : "本机记录不区分登录账号").font(.callout).foregroundStyle(muted)
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }.keyboardShortcut("q")
             }

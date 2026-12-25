@@ -308,6 +308,13 @@ fn rejects_old_commands_and_unapproved_targets_before_io() {
             )["error"],
             "secret_required"
         );
+        assert_eq!(
+            engine.command(
+                br#"{"schema_version":4,"command":"refresh_local","source":"../pi"}"#,
+                None
+            )["error"],
+            "invalid_command"
+        );
         let raw = tm_snapshot_json(engine);
         let snapshot = CStr::from_ptr(raw).to_str().unwrap();
         assert!(!snapshot.contains("test-only"));
