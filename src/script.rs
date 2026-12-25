@@ -15,6 +15,7 @@ const MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
 const MAX_JSON: usize = 2 * 1024 * 1024;
 const MAX_BALANCES: usize = 12;
+const PRELUDE: &str = include_str!("../scripts/quota-common.js");
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScriptError;
@@ -260,7 +261,7 @@ fn validate_meta(meta: &mut Meta) -> Result<(), ScriptError> {
     Ok(())
 }
 
-fn run(
+pub(crate) fn run(
     source: &str,
     now: i64,
     name: &str,
@@ -278,7 +279,7 @@ fn run(
     let text = context
         .with(|ctx| -> rquickjs::Result<Option<String>> {
             ctx.eval::<(), _>(format!("Date.now = () => {now};"))?;
-            let module = Module::declare(ctx.clone(), "script.js", source)?;
+            let module = Module::declare(ctx.clone(), "script.js", format!("{PRELUDE}\n{source}"))?;
             let (module, promise) = module.eval()?;
             promise.finish::<()>()?;
             let namespace = module.namespace()?;

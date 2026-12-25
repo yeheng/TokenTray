@@ -21,14 +21,7 @@ export const meta = {
 };
 
 export function request(ctx) {
-  return {
-    method: "GET",
-    url: "https://api.siliconflow.cn/v1/user/info",
-    headers: {
-      "Authorization": "Bearer {{secrets.api_key}}",
-      "Accept": "application/json"
-    }
-  };
+  return bearerGet("https://api.siliconflow.cn/v1/user/info");
 }
 
 export function parse([res], ctx) {
@@ -40,13 +33,5 @@ export function parse([res], ctx) {
   if (typeof raw !== "string" && typeof raw !== "number") {
     throw new Error("totalBalance missing");
   }
-  return {
-    balances: [{
-      id: "balance",
-      kind: "credit",
-      label: "可用余额",
-      measure: { type: "money", amount: String(raw), currency: "CNY" },
-      observed_at: ctx.now
-    }]
-  };
+  return creditBalance(ctx.now, String(raw), "CNY");
 }

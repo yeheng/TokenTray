@@ -1,4 +1,5 @@
 use super::*;
+use chrono::DateTime;
 use std::{fs, io::Write, path::PathBuf};
 
 fn log_file(home: &Path, name: &str, body: &str) -> PathBuf {
@@ -572,7 +573,7 @@ fn catalog_drives_flat_windows_and_keeps_v4_compatible() {
     let results = read(Some(&home), NOW, None);
     assert_eq!(results.len(), AGENTS.len());
     let agents = view(&results, NOW);
-    for (entry, agent) in agents.iter().zip(AGENTS) {
+    for (entry, agent) in agents.iter().zip(AGENTS.iter()) {
         assert_eq!(entry["source"], agent.id);
         assert_eq!(entry["label"], agent.label);
         assert_eq!(

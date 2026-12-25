@@ -9,7 +9,7 @@ app:
 	cp macos/Info.plist $(APP)/Contents/
 	swiftc -target $$(uname -m)-apple-macosx13.0 -module-cache-path target/swift-cache \
 		-import-objc-header macos/TokenTray.h macos/*.swift target/debug/libtokentray.a \
-		-lsqlite3 -framework Security -framework SystemConfiguration -o $(BIN)
+		-lsqlite3 -framework Security -framework SystemConfiguration -framework WebKit -o $(BIN)
 	codesign --force --sign - $(APP)
 
 run: app

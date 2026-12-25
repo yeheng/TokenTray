@@ -21,14 +21,7 @@ export const meta = {
 };
 
 export function request(ctx) {
-  return {
-    method: "GET",
-    url: "https://api.kimi.com/coding/v1/usages",
-    headers: {
-      "Authorization": "Bearer {{secrets.api_key}}",
-      "Accept": "application/json"
-    }
-  };
+  return bearerGet("https://api.kimi.com/coding/v1/usages");
 }
 
 export function parse([res], ctx) {
@@ -67,26 +60,10 @@ export function parse([res], ctx) {
   const monthly = ratioWindow(usages.limit_month_total) || ratioWindow(usages.limit_month_code);
   const balances = [];
   if (fiveHour) {
-    balances.push({
-      id: "5h",
-      kind: "quota",
-      label: "5 小时窗口",
-      window: "rolling_5h",
-      measure: { type: "percent", pct: fiveHour.pct },
-      observed_at: ctx.now,
-      resets_at: fiveHour.resetsAt
-    });
+    balances.push(quotaBalance(ctx.now, "5h", "5 小时窗口", "rolling_5h", fiveHour.pct, fiveHour.resetsAt));
   }
   if (monthly) {
-    balances.push({
-      id: "month",
-      kind: "quota",
-      label: "月窗口",
-      window: "monthly",
-      measure: { type: "percent", pct: monthly.pct },
-      observed_at: ctx.now,
-      resets_at: monthly.resetsAt
-    });
+    balances.push(quotaBalance(ctx.now, "month", "月窗口", "monthly", monthly.pct, monthly.resetsAt));
   }
   if (balances.length === 0) {
     throw new Error("no coding plan windows");

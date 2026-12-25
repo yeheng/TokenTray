@@ -21,14 +21,7 @@ export const meta = {
 };
 
 export function request(ctx) {
-  return {
-    method: "GET",
-    url: "https://api.deepseek.com/user/balance",
-    headers: {
-      "Authorization": "Bearer {{secrets.api_key}}",
-      "Accept": "application/json"
-    }
-  };
+  return bearerGet("https://api.deepseek.com/user/balance");
 }
 
 export function parse([res], ctx) {
@@ -40,13 +33,5 @@ export function parse([res], ctx) {
   if (!info || typeof info.total_balance !== "string" || typeof info.currency !== "string") {
     throw new Error("balance entry invalid");
   }
-  return {
-    balances: [{
-      id: "balance",
-      kind: "credit",
-      label: "可用余额",
-      measure: { type: "money", amount: info.total_balance, currency: info.currency },
-      observed_at: ctx.now
-    }]
-  };
+  return creditBalance(ctx.now, info.total_balance, info.currency);
 }

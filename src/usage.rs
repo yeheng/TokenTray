@@ -1,13 +1,13 @@
 // Only normalized counters, opaque identities and scan checkpoints leave the log reader.
 use crate::model::{Health, MINUTE};
 use agents::AGENTS;
-use chrono::DateTime;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path};
 
 mod agents;
+mod js;
 mod pricing;
 mod store;
 #[cfg(test)]
@@ -32,31 +32,22 @@ fn key(bytes: &[u8]) -> Key {
     digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
 pub const CODEX_ID: &str = "codex-rollout";
 
 struct Agent {
     id: &'static str,
     label: &'static str,
-    reader: Reader,
-}
-
-enum Reader {
-    Jsonl(Jsonl),
-    Direct(fn(&Path, i64) -> Result<History, Health>),
-}
-
-struct Jsonl {
-    roots: &'static [&'static str],
-    matches: fn(&str) -> bool,
-    relevant: fn(&str) -> bool,
-    decode: fn(&mut Cursor, &Value, &Location) -> Result<Option<Event>, Health>,
-    replace_partial: bool,
-}
-
-struct Location<'a> {
-    path: &'a Path,
-    file: &'a Key,
-    offset: u64,
+    source: &'static str,
+    meta: agents::UsageMeta,
 }
 
 pub type Histories = HashMap<&'static str, Result<History, Health>>;
@@ -74,31 +65,20 @@ pub fn read(home: Option<&Path>, now: i64, only: Option<&str>) -> Histories {
         .iter()
         .filter(|a| only.is_none_or(|id| id == a.id))
         .map(|agent| {
-            let result = home
-                .ok_or(Health::ReadError)
-                .and_then(|home| match &agent.reader {
-                    Reader::Jsonl(log) => {
-                        let db = cache
-                            .get_or_insert_with(|| store::open(home))
-                            .as_mut()
-                            .map_err(|e| *e)?;
-                        store::sync(db, home, agent.id, log, now)
-                    }
-                    Reader::Direct(read) => read(home, now),
-                });
+            let result = home.ok_or(Health::ReadError).and_then(|home| {
+                if let Some(config) = agent.sqlite() {
+                    return agents::sqlite(home, agent, config, now);
+                }
+                agent.jsonl().ok_or(Health::ReadError)?;
+                let db = cache
+                    .get_or_insert_with(|| store::open(home))
+                    .as_mut()
+                    .map_err(|e| *e)?;
+                store::sync(db, home, agent, now)
+            });
             (agent.id, result)
         })
         .collect()
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Cursor {
-    model: String,
-    thread: Option<Key>,
-    fork_time: Option<i64>,
-    fork_end: Option<u64>,
-    previous: Option<Parts>,
-    high: Option<Parts>,
 }
 
 struct Event {
@@ -146,55 +126,65 @@ fn model_name(raw: Option<&str>) -> String {
     .to_owned()
 }
 
-fn timestamp(row: &Value) -> Result<i64, Health> {
-    let stamp = &row["timestamp"];
-    if let Some(n) = stamp.as_i64() {
-        return Ok(if n > 0 && n < 10_000_000_000 {
-            n * 1000
-        } else {
-            n
+fn event_from_value(value: Value) -> Result<Event, Health> {
+    let object = value.as_object().ok_or(Health::SchemaChanged)?;
+    let id_value = object
+        .get("id")
+        .filter(|value| !value.is_null())
+        .ok_or(Health::SchemaChanged)?;
+    let at = object
+        .get("at")
+        .and_then(Value::as_i64)
+        .ok_or(Health::SchemaChanged)?;
+    let complete = match object.get("complete") {
+        None => true,
+        Some(value) => value.as_bool().ok_or(Health::SchemaChanged)?,
+    };
+    let models = object
+        .get("models")
+        .and_then(Value::as_array)
+        .filter(|models| !models.is_empty() && models.len() <= 64)
+        .ok_or(Health::SchemaChanged)?;
+    let mut parsed = Vec::with_capacity(models.len());
+    for model in models {
+        let model = model.as_object().ok_or(Health::SchemaChanged)?;
+        let values = model
+            .get("parts")
+            .and_then(Value::as_array)
+            .filter(|parts| parts.len() == 4)
+            .ok_or(Health::SchemaChanged)?;
+        let mut parts = [0u64; 4];
+        for (slot, value) in parts.iter_mut().zip(values) {
+            *slot = value.as_u64().ok_or(Health::SchemaChanged)?;
+        }
+        let hour_writes = match model.get("hour_writes") {
+            None | Some(Value::Null) => 0,
+            Some(value) => value.as_u64().ok_or(Health::SchemaChanged)?,
+        };
+        if hour_writes > parts[3] {
+            return Err(Health::SchemaChanged);
+        }
+        let ticks = match model.get("ticks") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => Some(number.as_u64().ok_or(Health::SchemaChanged)?),
+            Some(Value::String(text)) => {
+                Some(text.parse::<u64>().map_err(|_| Health::SchemaChanged)?)
+            }
+            Some(_) => return Err(Health::SchemaChanged),
+        };
+        parsed.push(Model {
+            name: model_name(model.get("name").and_then(Value::as_str)),
+            parts,
+            hour_writes,
+            ticks,
         });
     }
-    stamp
-        .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp_millis())
-        .ok_or(Health::SchemaChanged)
-}
-
-fn optional_count(v: &Value) -> Result<u64, Health> {
-    if v.is_null() {
-        Ok(0)
-    } else {
-        v.as_u64().ok_or(Health::SchemaChanged)
-    }
-}
-
-impl Jsonl {
-    fn parse(
-        &self,
-        cursor: &mut Cursor,
-        bytes: &[u8],
-        location: &Location,
-        cutoff: i64,
-    ) -> Result<Option<Event>, Health> {
-        let Ok(line) = std::str::from_utf8(bytes) else {
-            return Ok(None);
-        };
-        if !(self.relevant)(line) {
-            return Ok(None);
-        }
-        let Ok(row) = serde_json::from_slice::<Value>(bytes) else {
-            return Ok(None);
-        };
-        // Historical rows can still establish a baseline for cumulative counters.
-        let result = (self.decode)(cursor, &row, location);
-        let at = timestamp(&row).or_else(|_| timestamp(&row["message"]));
-        if at.is_ok_and(|at| at <= cutoff) && row["type"] != "session_meta" {
-            return Ok(None);
-        }
-        result
-    }
+    Ok(Event {
+        id: key(&serde_json::to_vec(id_value).map_err(|_| Health::SchemaChanged)?),
+        at,
+        models: parsed,
+        complete,
+    })
 }
 
 pub struct History {

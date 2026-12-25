@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Color {
     private static func adaptive(_ light: Int, _ dark: Int) -> Color {
@@ -84,6 +85,48 @@ struct QuotaMeter: View {
     }
 }
 
+private struct OverviewDrop: DropDelegate {
+    let tray: Tray
+    let target: String
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging = tray.draggingOverview, dragging != target else { return }
+        tray.moveOverview(dragging, to: target)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        tray.draggingOverview = nil
+        return true
+    }
+}
+
+private struct OverviewDropTarget: ViewModifier {
+    @ObservedObject var tray: Tray
+    let target: String
+
+    func body(content: Content) -> some View {
+        let ids = tray.overviewItems.map(\.id)
+        let index = ids.firstIndex(of: target) ?? 0
+        content
+            .onDrop(of: [.text], delegate: OverviewDrop(tray: tray, target: target))
+            .contextMenu {
+                Button("上移") { tray.shiftOverview(target, by: -1) }.disabled(index <= 0)
+                Button("下移") { tray.shiftOverview(target, by: 1) }.disabled(index >= ids.count - 1)
+                Divider()
+                Button("置顶") { if let first = ids.first { tray.moveOverview(target, to: first) } }.disabled(index <= 0)
+                Button("置底") { if let last = ids.last { tray.moveOverview(target, to: last) } }.disabled(index >= ids.count - 1)
+            }
+    }
+}
+
+private extension View {
+    func overviewDropTarget(tray: Tray, target: String) -> some View {
+        modifier(OverviewDropTarget(tray: tray, target: target))
+    }
+}
+
 struct Panel: View {
     @ObservedObject var tray: Tray
     @State private var querying: String?
@@ -143,15 +186,17 @@ struct Panel: View {
     private func sourceSection(_ source: Snapshot.Source, rows: [Snapshot.Widget]) -> some View {
         let sameTime = rows.allSatisfy { $0.freshness == rows.first?.freshness }
         let local = source.id == "codex-rollout"
+        let credential = source.secretLabel != nil || source.loginUrl != nil
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 7) {
+                ReorderHandle(tray: tray, target: "source:\(source.id)")
                 Text(source.label).font(.headline).layoutPriority(1)
                 Spacer(minLength: 0)
                 if source.fetching {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel(local ? "正在读取本机记录" : "正在查询余额")
-                } else if source.secretLabel != nil {
-                    Button(querying == source.id ? "取消" : "查询") {
+                } else if credential {
+                    Button(querying == source.id ? "取消" : (source.loginUrl != nil ? "登录" : "查询")) {
                         tray.draftKeys.removeAll()
                         querying = querying == source.id ? nil : source.id
                     }.buttonStyle(.borderless).foregroundStyle(Color.jade)
@@ -183,7 +228,7 @@ struct Panel: View {
                     Text(row.freshness).font(.callout).foregroundStyle(Color.subdued)
                 }
             }
-            if querying == source.id, source.secretLabel != nil {
+            if querying == source.id, credential {
                 KeyQuery(tray: tray, source: source, muted: .subdued, button: "查询") { querying = nil }
             }
         }.padding(.vertical, 16)
@@ -209,15 +254,19 @@ struct Panel: View {
                         }.buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 6)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 24)
                 } else {
-                    Accounts(tray: tray, muted: .subdued)
-                    let sources = tray.addedSources
-                    ForEach(sources) { source in
-                        if !tray.overviewProfiles.isEmpty || source.id != sources.first?.id {
+                    ForEach(tray.overviewItems) { item in
+                        if item.id != tray.overviewItems.first?.id {
                             Divider().overlay(Color.rule)
                         }
-                        sourceSection(source, rows: tray.snapshot?.dashboard.widgets.filter {
-                            $0.source == source.id
-                        } ?? [])
+                        switch item {
+                        case .profile(let profile):
+                            AccountRow(tray: tray, profile: profile, muted: .subdued, managing: false)
+                                .overviewDropTarget(tray: tray, target: item.id)
+                        case .source(let source):
+                            sourceSection(source, rows: tray.snapshot?.dashboard.widgets.filter {
+                                $0.source == source.id
+                            } ?? []).overviewDropTarget(tray: tray, target: item.id)
+                        }
                     }
                 }
             }

@@ -221,7 +221,7 @@ export function parse([res], ctx) {     // 阶段二：只处理响应
 
 ### 6.2 沙箱与能力
 
-- **QuickJS**：当前使用 `rquickjs` 0.14。Rust 通过 `include_str!` 内嵌 `scripts/*.js`，在 `src/lib.rs` 的 `BUILTINS` 注册。查询期间各阶段在阻塞工作线程中创建独立运行时，跨阶段数据通过参数传递。
+- **QuickJS**：当前使用 `rquickjs` 0.14。Rust 通过 `include_str!` 内嵌额度与余额脚本 `scripts/*.js`（在 `src/lib.rs` 的 `BUILTINS` 注册）以及本机用量解析脚本 `scripts/usage/*.js`。查询期间各阶段在阻塞工作线程中创建独立运行时，跨阶段数据通过参数传递。
 - 关闭：`fetch`、文件系统、定时器、`os`/`std` 原生模块、动态库模块（`dyn-load` 不启用）。只暴露 `JSON`、`Math`、`String`、`RegExp`、以及 `ctx`。
 - 限制：内存上限（`set_memory_limit`；启用 `rust-alloc` 或 `allocator` 特性时它不起作用，所以两个都不启用）、栈上限（`set_max_stack_size`）、**墙钟 200ms**（`set_interrupt_handler` 到期中断）、输入体积上限 2MB。
   - 大文件（rollout JSONL 几十 MB）不能整份丢给 JS：core 按 `meta.paths` 的声明流式筛选，只交出选中的字段（§6.1）。
@@ -244,7 +244,7 @@ export function parse([res], ctx) {     // 阶段二：只处理响应
 | 从浏览器导入 | 读 Chrome/Safari cookie 库 | **不做**：要访问「Chrome Safe Storage」钥匙串条目，弹窗形同钓鱼，且各浏览器加密格式易变 |
 
 core 侧：
-- **每账号独立 cookie jar**（reqwest `cookies` 特性 / `cookie_store` [P]），整体作为一个 blob 存 Keychain；`Set-Cookie` 就地更新。
+- **每账号独立 cookie jar**，整体作为一个 blob 存 Keychain；`Set-Cookie` 就地更新。当前实现内嵌登录，手动粘贴暂未提供；shell 把登录域内的 Cookie 交给 core，由 core 按 `meta.cookies` 过滤，快照与日志不包含 Cookie。
 - cookie 只发给该来源获准的操作；账号之间 jar 不共享。
 - **401/403 → `session_expired`**（与 `auth_required` 区分），UI 给「重新登录」按钮 → shell 重开登录窗。
 - 登录窗规则：显示当前 URL；不注入 JS、不读页面内容、不捕获密码；只收声明域名的 cookie；每个账号独立 `WKWebsiteDataStore`（避免会话串号）。
@@ -357,7 +357,7 @@ show = "remaining"
 - **Anthropic Analytics 例外**：官方数据通常延迟 4 小时内、最长 24 小时，周期放宽到 1h，`observed_at` 取响应里的 `data_refreshed_at`，`stale_after_ms` 设为 24 小时。金额是**以美分计的字符串**；默认每页只有 20 行，取 `limit=1000`，仍有 `has_more` 就报错，不显示不完整的合计。
 - **退避**：`Retry-After` 优先，否则指数退避 + 抖动，单源上限 30min。参考事实：社区轮询 Claude 未文档化接口出现过连续 111 次 429 [S]。
 - **订阅额度与余额存储**：目前只驻留内存，启动重读。需要离线恢复时，SQLite 以 `(account_id, source_id, balance_id, observed_at)` 去重，保留最近有效观测及前一条。写入完整来源身份、版本、作用域、读取与观测时间、窗口身份、重置时间、measure、可信度和校验结果。失效标记与更新同事务保存，重启时校验配置和来源版本并重算状态，不复用缓存文案。暂不做 90 天历史和降采样。
-- **凭证**：M0 仅按次查询，密钥用完即弃，不保存。M1 引入 Keychain（macOS）。core 通过 `secret_get(ref)` / `secret_set(ref, value)` / `session_set` 回调在请求时取回，用完即弃。配置、SQLite、日志、快照里都没有凭证。
+- **凭证**：API 密钥与每个来源的 cookie jar 以 Keychain 通用密码条目保存（服务 `local.tokentray.app`，账号 `secret:<source_id>` / `session:<source_id>`），由 shell 在后台队列读写；查询时 shell 从 Keychain 取出密钥传给 core，core 不落盘。cookie jar 由 core 通过 `tm_session_set` / `tm_session_json` 接收和回写（含响应 `Set-Cookie` 更新），启动时恢复，移除来源时清除；配置、SQLite、日志、快照里都没有凭证。
 - **Admin key 权限过大**：接入文案要求最小权限；UI 标「组织级」。是否有只读变体需核实（见 §13）。
 
 ---
@@ -388,7 +388,7 @@ show = "remaining"
 
 ### 9.2 菜单栏图标
 
-优先取概览中首个订阅账号的首个窗口。没有订阅账号时，取快照中首个已添加来源的部件。悬停提示与辅助功能共用摘要，订阅摘要包含平台、备注和有效窗口的剩余百分比。
+优先取概览中顺序最靠前的订阅账号的首个窗口。没有订阅账号时，取概览中顺序最靠前的已添加来源的部件。悬停提示与辅助功能共用摘要，订阅摘要包含平台、备注和有效窗口的剩余百分比。
 
 单色系统图标用形状传达状态。正常为空环，预警为半环，严重或耗尽为实心感叹号圆标，无有效读数为虚线环。订阅窗口的预警和严重阈值与面板一致。
 
@@ -398,7 +398,7 @@ show = "remaining"
 
 **页头**　「概览」「用量」「账号」用 14 pt 文字，点击区域各为 46 × 46 pt。选中项用玉绿色半粗体和 30 × 2 pt 下划线。下划线缓出 140 ms，开启「减少动态效果」时关闭动画。右侧刷新按钮（R）在「用量」只刷新所选工具，其他页刷新有效订阅，「概览」还刷新已添加的 Codex 本机额度。更多菜单可管理账号或退出（⌘Q）。
 
-**概览**　空面板提供添加或管理账号的入口。订阅组首行列出平台、备注和更新时间，点时间可单独刷新。查询中显示进度，失败时以说明替代旧读数，登录失效时提供「重新登录」。按量余额直接显示金额，点「查询」展开密钥输入框。
+**概览**　空面板提供添加或管理账号的入口。订阅组首行列出平台、备注和更新时间，点时间可单独刷新。查询中显示进度，失败时以说明替代旧读数，登录失效时提供「重新登录」。按量余额直接显示金额，点「查询」展开密钥输入框。条目左侧把手可拖动排序，右键菜单可上移、下移、置顶、置底；订阅账号与已添加来源统一排序，顺序保存在本机偏好，不按额度自动排序。
 
 - 窗口名和重置时间靠左，剩余百分比靠右。下方间隔 6 pt 绘制 34 格刻度，高 9 pt，格间距 2 pt，圆角 1.4 pt。填充从左向右表示剩余比例，限定在 0–100%。
 - 以**已用比例**判断颜色。低于 70% 用 `jade`，达到 70% 用 `caution`，达到 90% 用 `critical` 并加三角警示图标。陈旧读数改用 `subdued`。
@@ -429,11 +429,11 @@ show = "remaining"
 
 在安装 Rust 和 Xcode 命令行工具的 macOS 上运行 `make run`，或直接打开构建产物 `target/TokenTray.app`。应用仅出现在菜单栏。本地构建使用临时签名，尚未公证。
 
-- 「概览」只显示登录成功过的订阅账号和在「账号」中手动添加的来源。没有条目时只显示添加入口。菜单栏图标也只取已添加的条目。移除后立即隐藏，重启后保留选择。
+- 「概览」只显示登录成功过的订阅账号和在「账号」中手动添加的来源。没有条目时只显示添加入口。菜单栏图标也只取已添加的条目。移除后立即隐藏，重启后保留选择和手动排序。
 - 「概览」手动刷新已连接的订阅账号，添加过「Codex · 本机日志」时也刷新该来源。本机额度按修改时间选取最近 12 个 rollout，每个最多读取末尾 2 MiB。取各文件最后一个包含默认额度组的事件，再按观测时间选最新一条。只识别 300 / 10080 分钟的窗口。超过一小时标陈旧，重置后隐藏数值。很长的非额度事件可能把有效记录挤出扫描范围。
 - 本机记录不区分登录账号。「用量」可选择 Codex、Claude Code、Grok Build、Pi、mcode 或 ZCode，查看最近 1、3、7、24 小时或 7、30 天的本机 Token 增量。各平台分别展示，不跨平台加总。切换图表不会联网。
-- 在「账号 → 添加账号或来源」选择官方接口，输入密钥并点击「添加并查询」。提交后保留来源 ID，每个接口最多一项。再次查询时在「概览」点「查询」并重新输入密钥。两处都调用 `refresh_source`。OpenRouter、DeepSeek、SiliconFlow、Moonshot、MiniMax M Plan、GLM Coding Plan、Kimi Coding 共用 QuickJS 请求和解析流程。Rust 校验每步的 HTTPS 目标、方法和路径，向 Authorization 注入密钥，再用 reqwest 发送请求。提交时清空该来源的输入，切换面板或关闭时清空全部密钥输入。OpenRouter 仅应使用 Billing 只读管理密钥，客户端无法核实实际权限。旧命令 `query_credits` 仍映射到 `credits`。
-- 当前仅加载内置脚本。Cursor 脚本可用模拟 Cookie 测试，尚无 Cursor 登录入口。用户脚本和持久化授权仍在规划中。
+- 在「账号 → 添加账号或来源」选择官方接口，输入密钥并点击「添加并查询」。提交后保留来源 ID，每个接口最多一项；密钥保存在 macOS 钥匙串，再次在「概览」点「查询」时可留空直接使用已保存密钥，也可粘贴新密钥覆盖或移除保存的密钥。两处都调用 `refresh_source`。OpenRouter、DeepSeek、SiliconFlow、Moonshot、MiniMax M Plan、GLM Coding Plan、Kimi Coding 共用 QuickJS 请求和解析流程。Rust 校验每步的 HTTPS 目标、方法和路径，向 Authorization 注入密钥，再用 reqwest 发送请求。提交时清空该来源的输入，切换面板或关闭时清空全部密钥输入。OpenRouter 仅应使用 Billing 只读管理密钥，客户端无法核实实际权限。旧命令 `query_credits` 仍映射到 `credits`。
+- 当前仅加载内置脚本（额度/余额脚本与 `scripts/usage/` 下的本机用量解析脚本）。Cursor 使用内嵌 `WKWebView` 登录窗口：每次登录使用独立非持久数据存储，只把该来源声明域名的 Cookie 交给 core，core 按 `meta.cookies` 的名称和域名过滤校验。会话保存在 macOS 钥匙串，启动时恢复，刷新后的 `Set-Cookie` 回写钥匙串；移除来源时清除凭据。手动粘贴 Cookie 与用户脚本、持久化授权仍在规划中。
 - `make test` 构建应用并执行离线测试。已有有效本机额度记录时，可运行 `target/TokenTray.app/Contents/MacOS/TokenTray --check-codex` 检查从读取、异步回调到 Swift 解码的完整路径，结果不打印个人用量。
 - 额度刻度显示剩余比例，超额时另列实际已用百分比，窗口重置后隐藏刻度。相同来源的时间文案一致时只显示一次。
 
@@ -445,21 +445,21 @@ show = "remaining"
 
 - `tm_command_json` 接受 `{"schema_version":4,"command":"refresh_local","source":"pi"}`。省略 `source` 刷新全部，给定来源时只接受注册表中的 ID。调用方不能传入日志路径、SQL、密钥或命令。刷新异步执行，收到回调后用 `tm_snapshot_json` 读取结果。
 - `dashboard.agent_usage` 按注册顺序返回来源数组，每项包含 `source`、`label` 和 `windows`。成功时带 `fetched_at`，窗口按 1、3、7、24、168、720 小时排列。缺少记录时对应窗口总量为 0。读取失败只为该来源返回 `error` 和空数组。`dashboard.usage_fetching` 表示本机统计正在刷新。旧版 `dashboard.token_usage` 保留原有三来源结构。
-- 在 `src/usage/agents.rs` 的 `AGENTS` 注册唯一 ID、显示名和读取器。`Reader::Jsonl` 声明根目录、文件和行筛选、事件解析以及是否用完整记录替换部分记录。滚动扫描、去重和增量缓存由 `store.rs` 共用。`Reader::Direct` 从已有的结构化统计库读取独立样本，自行确保唯一性。两条路径都按毫秒时间、模型、四类互斥 Token 计数和可选费用汇总。菜单、图表、六档统计和估价逻辑共用同一份结果。
+- 本机用量的来源声明、行筛选字段和解析都在 `scripts/usage/*.js`。脚本导出 `meta` 与 `decode(state, row, ctx)`：`meta` 声明根目录、文件名、预筛标签、允许交给脚本的字段、时间字段以及是否用完整记录替换部分记录；JSONL 来源由 `store.rs` 逐行预筛并按 `pick` 裁剪后再交给 JS，日志里的对话内容不进 JS。`state` 是逐文件持久的扫描游标，`decode` 返回新的游标和归一化事件或 `null`。Rust 校验事件结构、时间范围、模型名和四类互斥 Token 计数，再交给 `store.rs` 做滚动扫描、去重和增量缓存。ZCode 的 SQLite 查询仍由 Rust 只读执行，列映射和校验在同样接口的 JS 中完成。菜单、图表、六档统计和估价逻辑共用同一份结果。
 - `target/TokenTray.app/Contents/MacOS/TokenTray --check-local` 检查所有注册来源的刷新、回调和窗口解码。
 
 | 来源 | 默认路径 | 计数规则 |
 |---|---|---|
-| Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl` | 去掉重复快照，优先使用 `last_token_usage`，缺失时只计算超过此前累计最高值的增量。分叉先按截止序号、再按子线程创建时间排除继承记录。 |
-| Claude Code | `~/.claude/projects/**/*.jsonl` | 按 assistant 消息 ID 去重，完成记录优先，其次取输出较大的记录。缓存读取和写入单列。 |
-| Grok Build | `~/.grok/{sessions,archived_sessions}/**/updates.jsonl` | 每条 `turn_completed` 按会话和 prompt ID 计一次，缺少 ID 时使用文件偏移。优先合计各模型明细，缺失时取整轮总量。 |
-| Pi | `~/.pi/agent/sessions/**/*.jsonl` | 读取 assistant 的 `message.usage`。按提供商与响应 ID 去重，缺响应 ID 时使用记录 ID 和时间。输入、读缓存、写缓存和输出分列，校验 `totalTokens`。 |
-| mcode | `~/.minimax/v2/sessions/**/messages.jsonl` | 读取 assistant 的 `message.usage`，时间取消息内的毫秒时间戳。按提供商与响应 ID 去重，缺响应 ID 时使用外层消息 ID 和时间。字段和校验同 Pi。 |
-| ZCode | `~/.zcode/cli/db/db.sqlite` | 只读查询 `model_usage`，按 `completed_at` 筛选，基于 `computed_total_tokens` 核对输入中的缓存，不叠加 `turn_usage` 或内嵌 agent 日志。 |
+| Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl` | `scripts/usage/codex.js`：去掉重复快照，优先使用 `last_token_usage`，缺失时只计算超过此前累计最高值的增量。分叉先按截止序号、再按子线程创建时间排除继承记录。 |
+| Claude Code | `~/.claude/projects/**/*.jsonl` | `scripts/usage/claude-code.js`：按 assistant 消息 ID 去重，完成记录优先，其次取输出较大的记录。缓存读取和写入单列。 |
+| Grok Build | `~/.grok/{sessions,archived_sessions}/**/updates.jsonl` | `scripts/usage/grok-build.js`：每条 `turn_completed` 按会话和 prompt ID 计一次，缺少 ID 时使用文件偏移。优先合计各模型明细，缺失时取整轮总量。 |
+| Pi | `~/.pi/agent/sessions/**/*.jsonl` | `scripts/usage/pi.js`：读取 assistant 的 `message.usage`。按提供商与响应 ID 去重，缺响应 ID 时使用记录 ID 和时间。输入、读缓存、写缓存和输出分列，校验 `totalTokens`。 |
+| mcode | `~/.minimax/v2/sessions/**/messages.jsonl` | `scripts/usage/mcode.js`：读取 assistant 的 `message.usage`，时间取消息内的毫秒时间戳。按提供商与响应 ID 去重，缺响应 ID 时使用外层消息 ID 和时间。字段和校验同 Pi。 |
+| ZCode | `~/.zcode/cli/db/db.sqlite` | `scripts/usage/zcode.js`：只读查询 `model_usage`，按 `completed_at` 筛选，基于 `computed_total_tokens` 核对输入中的缓存，不叠加 `turn_usage` 或内嵌 agent 日志。 |
 
 - 窗口从当前时刻向前滚动，左开右闭。1、3、7 小时分别按 5、15、30 分钟分段，24 小时按小时分段，7、30 天按连续 24 小时分段。总量为未缓存输入、缓存读取、缓存写入和输出之和。缓存命中率为缓存读取占全部输入的比例。推理 Token 已包含在输出里。
 - 平均速率按所选时段的总时长计算，包含无记录时段。1、3 小时显示每分钟均值，7、24 小时显示每小时均值，7、30 天显示日均值和首末记录日期。日志缺失会低估总量与平均速率。
-- 统计缓存位于 `~/Library/Caches/TokenTray/usage-v1.sqlite3`。只存来源、摘要标识、规范化模型名、计数、日志费用、时间和扫描进度。升级时重建派生缓存。每个来源单独提交事务，按字节偏移续读，校验已读尾部摘要。截断或摘要变化时重建该文件的统计。升级后首次从现存日志回填，刷新时清理超过 30 天的事件，退出后删除缓存可在下次启动时重建。
+- 统计缓存位于 `~/Library/Caches/TokenTray/usage-v1.sqlite3`。只存来源、摘要标识、规范化模型名、计数、日志费用、时间和脚本返回的扫描游标。升级时重建派生缓存。每个来源单独提交事务，按字节偏移续读，校验已读尾部摘要。截断或摘要变化时重建该文件的统计。升级后首次从现存日志回填，刷新时清理超过 30 天的事件，退出后删除缓存可在下次启动时重建。
 - 使用默认目录下的普通 JSONL 文件和 ZCode 用量库，不跟随符号链接。JSONL 按文件增量扫描，ZCode 只查询时间戳、模型名和计数字段。单行读取上限 2 MiB，未换行的末条等待下次扫描。超长行、压缩文件、缺失的日志或分叉标识可能导致统计不完整。未将 CLI 的本机用量映射到订阅账号或折算为额度百分比。
 
 ### 账号与订阅额度（P1）
@@ -538,7 +538,7 @@ show = "remaining"
 | **持活会话 cookie** | 凭证价值最高 | 不做浏览器导入；登录由用户亲眼完成；每账号独立 jar；只用于授权操作 |
 | 脚本/接口语义漂移 | 出现「可信的错数字」 | core 范围 + 语义检查，不通过即停止显示（v1 评审阻断项）；首次取数和低用量时仍可能漏过（§6.1） |
 | 组织级统计被误读成个人 | 看到陌生大额数字 | 强制 `scope` 标注 + 首次接入提示 |
-| Admin key 权限过大 | 泄露影响面大 | 最小权限文案 + 不落盘 + 不日志；只读变体见下方缺口 |
+| Admin key 权限过大 | 泄露影响面大 | 最小权限文案 + 钥匙串保存 + 不日志；只读变体见下方缺口 |
 | 平台百分比黑盒 | 跨平台比较误导 | 禁止跨账号合计与排序；托盘只显示钉住项；「剩多少」不给编造绝对值 |
 | 面板 340pt 塞不下太多部件 | 可读性崩 | 部件 ≤8；环形 ≤5 类；密度档 8 |
 | QuickJS 单线程 | 脚本并发受限 | 先隔离运行，实测后再决定是否并行 |

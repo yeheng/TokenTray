@@ -1,4 +1,5 @@
 use super::*;
+use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     fs::{self, File},
@@ -31,16 +32,16 @@ pub(super) fn open(home: &Path) -> Result<Connection, Health> {
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    // Earlier cursors skipped events older than 3 hours. Rebuild from the original logs.
+    // Earlier schemas stored Rust-only adapters and cursors. Rebuild from the original logs.
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? {
-        0 | 2 | 3 => db.execute_batch(
+        0 | 2 | 3 | 4 => db.execute_batch(
             "BEGIN IMMEDIATE;
              DROP TABLE IF EXISTS events;
              DROP TABLE IF EXISTS files;
-             PRAGMA user_version=4;
+             PRAGMA user_version=5;
              COMMIT;",
         )?,
-        4 => (),
+        5 => (),
         _ => return Err(Health::ReadError),
     }
     db.execute_batch(
@@ -64,14 +65,14 @@ pub(super) fn open(home: &Path) -> Result<Connection, Health> {
 pub(super) fn sync(
     db: &mut Connection,
     home: &Path,
-    app: &str,
-    log: &Jsonl,
+    agent: &Agent,
     now: i64,
 ) -> Result<History, Health> {
+    let log = agent.jsonl().ok_or(Health::ReadError)?;
     let cutoff = now - RETENTION;
     let tx = db.transaction()?;
     tx.execute("DELETE FROM seen", [])?;
-    for root in log.roots {
+    for root in &log.roots {
         let root = home.join(root);
         if !root.try_exists().map_err(|_| Health::ReadError)? {
             continue;
@@ -82,7 +83,7 @@ pub(super) fn sync(
                 continue;
             }
             let name = entry.file_name().to_string_lossy();
-            if !(log.matches)(&name) {
+            if !log.files.matches(&name) {
                 continue;
             }
             let meta = entry.metadata().map_err(|_| Health::ReadError)?;
@@ -94,12 +95,19 @@ pub(super) fn sync(
             if modified.as_millis() as i64 <= cutoff {
                 continue;
             }
-            scan(&tx, app, log, entry.path(), modified.as_nanos() as i64, now)?;
+            scan(
+                &tx,
+                agent,
+                log,
+                entry.path(),
+                modified.as_nanos() as i64,
+                now,
+            )?;
         }
     }
     tx.execute(
         "DELETE FROM files WHERE app=?1 AND file NOT IN (SELECT file FROM seen)",
-        [app],
+        [agent.id],
     )?;
     tx.execute("DELETE FROM events WHERE at<=?1", [cutoff])?;
     // Select the most complete version even when the CLI copied a log to an archive.
@@ -107,7 +115,7 @@ pub(super) fn sync(
         SELECT at,models FROM (
             SELECT e.*,row_number() OVER (PARTITION BY id ORDER BY complete DESC,output DESC,at DESC) AS rank
             FROM events e JOIN files f USING(file) WHERE f.app=?1 AND at<=?2
-        ) WHERE rank=1")?.query_map(params![app,now], |r| {
+        ) WHERE rank=1")?.query_map(params![agent.id,now], |r| {
             Ok((r.get(0)?, r.get::<_,String>(1)?))
         })?.map(|row| {
             let (at, models) = row?;
@@ -129,10 +137,56 @@ fn tail(f: &mut File, pos: u64) -> Result<Key, Health> {
     Ok(key(&bytes[..n]))
 }
 
+fn pointer<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for part in path.strip_prefix('/')?.split('/') {
+        current = current.as_object()?.get(part)?;
+    }
+    Some(current)
+}
+
+fn pointer_time(value: &Value, path: &str) -> Option<i64> {
+    let stamp = pointer(value, path)?;
+    if let Some(n) = stamp.as_i64() {
+        return Some(if n > 0 && n < 10_000_000_000 {
+            n * 1000
+        } else {
+            n
+        });
+    }
+    stamp
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp_millis())
+}
+
+fn pick(value: &Value, paths: &[String]) -> Value {
+    fn insert(target: &mut serde_json::Map<String, Value>, parts: &[&str], value: Value) {
+        if parts.len() == 1 {
+            target.insert(parts[0].to_owned(), value);
+            return;
+        }
+        let child = target
+            .entry(parts[0].to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(object) = child.as_object_mut() {
+            insert(object, &parts[1..], value);
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for path in paths {
+        if let Some(found) = pointer(value, path) {
+            let parts: Vec<&str> = path[1..].split('/').collect();
+            insert(&mut out, &parts, found.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 fn scan(
     db: &Connection,
-    app: &str,
-    log: &Jsonl,
+    agent: &Agent,
+    log: &agents::JsonlMeta,
     path: &Path,
     modified: i64,
     now: i64,
@@ -144,7 +198,12 @@ fn scan(
     }
     let size = meta.len();
     // One physical log may be recognized by more than one registered adapter.
-    let id = key(&[app.as_bytes(), b"\0", path.as_os_str().as_encoded_bytes()].concat());
+    let id = key(&[
+        agent.id.as_bytes(),
+        b"\0",
+        path.as_os_str().as_encoded_bytes(),
+    ]
+    .concat());
     db.execute("INSERT INTO seen VALUES(?1)", [&id])?;
     let saved = db
         .query_row(
@@ -169,18 +228,19 @@ fn scan(
             if size == pos {
                 return Ok(());
             }
-            (
-                pos,
-                serde_json::from_str::<Cursor>(&state).map_err(|_| Health::ReadError)?,
-            )
+            let state: Value = serde_json::from_str(&state).map_err(|_| Health::ReadError)?;
+            if !state.is_object() {
+                return Err(Health::ReadError);
+            }
+            (pos, state)
         }
         _ => {
             db.execute("DELETE FROM files WHERE file=?1", [&id])?;
             db.execute(
                 "INSERT INTO files VALUES(?1,?2,0,0,X'','{}')",
-                params![id, app],
+                params![id, agent.id],
             )?;
-            (0, Cursor::default())
+            (0, json!({}))
         }
     };
     file.seek(SeekFrom::Start(pos))
@@ -193,6 +253,13 @@ fn scan(
         WHERE ?7 AND (excluded.complete,excluded.output,excluded.at)>=(complete,output,at)",
     )?;
     const LIMIT: u64 = 2 * 1024 * 1024;
+    let cutoff = now - RETENTION;
+    let file_hex = hex(&id);
+    let parent = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned());
+    let mut decoder: Option<js::Decoder> = None;
     let mut line = vec![];
     while pos < size {
         line.clear();
@@ -213,34 +280,68 @@ fn scan(
             pos += n + skipped;
             continue;
         }
-        let event = log.parse(
-            &mut cursor,
-            &line,
-            &Location {
-                path,
-                file: &id,
-                offset: pos,
-            },
-            now - RETENTION,
-        )?;
+        let Ok(text) = std::str::from_utf8(&line) else {
+            pos += n;
+            continue;
+        };
+        if !log.tags.matches(text) {
+            pos += n;
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            pos += n;
+            continue;
+        };
+        let offset = pos;
         pos += n;
-        let Some(mut e) = event else { continue };
-        e.models.retain(|m| m.parts != [0; 4]);
-        if e.at <= now - RETENTION || e.at > now + 5 * MINUTE || e.models.is_empty() {
+        let pruned = pick(&row, &log.pick);
+        let old = pointer_time(&row, &log.time).is_some_and(|at| at <= cutoff);
+        let retained = log.retain_old.as_ref().is_some_and(|retain| {
+            pointer(&row, &retain.path).and_then(Value::as_str) == Some(retain.equals.as_str())
+        });
+        let context = json!({
+            "file": file_hex,
+            "parent": parent,
+            "offset": offset,
+            "now": now,
+        });
+        let decoded = match &mut decoder {
+            Some(decoder) => decoder.decode(&cursor, &pruned, &context),
+            None => {
+                let created =
+                    js::Decoder::new(agent.source, now).map_err(|_| Health::SchemaChanged)?;
+                let result = created.decode(&cursor, &pruned, &context);
+                decoder = Some(created);
+                result
+            }
+        };
+        let (state, event) = match decoded {
+            Ok(result) => result,
+            Err(_) if old && !retained => continue,
+            Err(_) => return Err(Health::SchemaChanged),
+        };
+        cursor = state;
+        if old && !retained {
+            continue;
+        }
+        let Some(event) = event else { continue };
+        let mut event = event_from_value(event)?;
+        event.models.retain(|m| m.parts != [0; 4]);
+        if event.at <= cutoff || event.at > now + 5 * MINUTE || event.models.is_empty() {
             continue;
         }
         // Adapters that replace partial events use single-model rows.
-        let output = e.models[0].parts[2];
+        let output = event.models[0].parts[2];
         if output > i64::MAX as u64 {
             return Err(Health::SchemaChanged);
         }
         insert.execute(params![
             id,
-            e.id,
-            e.at,
-            serde_json::to_string(&e.models).map_err(|_| Health::ReadError)?,
+            event.id,
+            event.at,
+            serde_json::to_string(&event.models).map_err(|_| Health::ReadError)?,
             output,
-            e.complete,
+            event.complete,
             log.replace_partial
         ])?;
     }

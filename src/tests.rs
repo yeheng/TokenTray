@@ -367,3 +367,63 @@ fn older_schema_errors_do_not_hide_newer_valid_records() {
     fs::write(root.join("rollout-live.jsonl"), LOG.replace("10080", "60")).unwrap();
     assert_eq!(codex::read(&root, NOW).unwrap_err(), Health::SchemaChanged);
 }
+
+#[test]
+fn session_keeps_only_declared_cookies() {
+    let declared = vec![("WorkosCursorSessionToken".to_string(), "cursor.com".to_string())];
+    let cookie = |name: &str, domain: &str, value: &str| session::Cookie {
+        name: name.into(),
+        value: value.into(),
+        domain: domain.into(),
+        path: "/".into(),
+        ..Default::default()
+    };
+    let valid = session::validate(
+        vec![
+            cookie("__cf_bm", "cursor.com", "noise"),
+            cookie("WorkosCursorSessionToken", ".cursor.com", "test-only"),
+            cookie("WorkosCursorSessionToken", "evil.example", "test-only"),
+        ],
+        &declared,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(valid.len(), 1);
+    assert_eq!(valid[0].name, "WorkosCursorSessionToken");
+    assert_eq!(valid[0].domain, "cursor.com");
+    assert_eq!(
+        session::validate(
+            vec![cookie("WorkosCursorSessionToken", "cursor.com", "bad;value")],
+            &declared,
+            NOW
+        )
+        .unwrap_err(),
+        "invalid_cookie"
+    );
+    unsafe {
+        let ptr = tm_engine_new();
+        let engine = &*ptr;
+        let reply = engine.session_set(
+            "cursor",
+            r#"[{"name":"WorkosCursorSessionToken","value":"test-only","domain":"cursor.com","path":"/"},{"name":"__cf_bm","value":"noise","domain":"cursor.com","path":"/"}]"#,
+        );
+        assert_eq!(reply, json!({"status":"ok","count":1}));
+        let stored = engine.session_json("cursor");
+        assert!(stored.contains("WorkosCursorSessionToken"));
+        assert!(!stored.contains("noise"));
+        assert_eq!(
+            engine.session_set("deepseek", "[]"),
+            json!({"error":"no_session_auth"})
+        );
+        assert_eq!(
+            engine.session_set("missing", "[]"),
+            json!({"error":"invalid_source"})
+        );
+        let raw = tm_snapshot_json(engine);
+        let snapshot = CStr::from_ptr(raw).to_str().unwrap();
+        assert!(!snapshot.contains("test-only"));
+        tm_string_free(raw);
+        tm_engine_free(ptr);
+    }
+}
+

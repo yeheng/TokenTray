@@ -22,14 +22,7 @@ export const meta = {
 };
 
 export function request(ctx) {
-  return {
-    method: "GET",
-    url: "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
-    headers: {
-      "Authorization": "{{secrets.api_key}}",
-      "Accept": "application/json"
-    }
-  };
+  return apiKeyGet("https://open.bigmodel.cn/api/monitor/usage/quota/limit");
 }
 
 export function parse([res], ctx) {
@@ -60,27 +53,11 @@ export function parse([res], ctx) {
   const balances = [];
   const fiveHour = tokenWindow(3, 5);
   if (fiveHour) {
-    balances.push({
-      id: "5h",
-      kind: "quota",
-      label: "5 小时窗口",
-      window: "rolling_5h",
-      measure: { type: "percent", pct: fiveHour.pct },
-      observed_at: ctx.now,
-      resets_at: fiveHour.resetsAt
-    });
+    balances.push(quotaBalance(ctx.now, "5h", "5 小时窗口", "rolling_5h", fiveHour.pct, fiveHour.resetsAt));
   }
   const weekly = tokenWindow(6, 1);
   if (weekly) {
-    balances.push({
-      id: "week",
-      kind: "quota",
-      label: "周窗口",
-      window: "weekly",
-      measure: { type: "percent", pct: weekly.pct },
-      observed_at: ctx.now,
-      resets_at: weekly.resetsAt
-    });
+    balances.push(quotaBalance(ctx.now, "week", "周窗口", "weekly", weekly.pct, weekly.resetsAt));
   }
   if (balances.length === 0) {
     throw new Error("no coding plan windows");

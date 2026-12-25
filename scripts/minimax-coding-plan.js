@@ -21,14 +21,7 @@ export const meta = {
 };
 
 export function request(ctx) {
-  return {
-    method: "GET",
-    url: "https://api.minimax.cn/backend/account/token_plan/remains_percent",
-    headers: {
-      "Authorization": "Bearer {{secrets.api_key}}",
-      "Accept": "application/json"
-    }
-  };
+  return bearerGet("https://api.minimax.cn/backend/account/token_plan/remains_percent");
 }
 
 export function parse([res], ctx) {
@@ -57,26 +50,16 @@ export function parse([res], ctx) {
   }
   const balances = [];
   if (row.current_interval_status !== 3 && row.current_interval_used_percent != null) {
-    balances.push({
-      id: "5h",
-      kind: "quota",
-      label: "5 小时窗口",
-      window: "rolling_5h",
-      measure: { type: "percent", pct: pctOf(row.current_interval_used_percent) },
-      observed_at: ctx.now,
-      resets_at: resetOf(row.end_time)
-    });
+    balances.push(quotaBalance(
+      ctx.now, "5h", "5 小时窗口", "rolling_5h",
+      pctOf(row.current_interval_used_percent), resetOf(row.end_time)
+    ));
   }
   if (row.current_weekly_status !== 3 && row.current_weekly_used_percent != null) {
-    balances.push({
-      id: "week",
-      kind: "quota",
-      label: "周窗口",
-      window: "weekly",
-      measure: { type: "percent", pct: pctOf(row.current_weekly_used_percent) },
-      observed_at: ctx.now,
-      resets_at: resetOf(row.weekly_end_time)
-    });
+    balances.push(quotaBalance(
+      ctx.now, "week", "周窗口", "weekly",
+      pctOf(row.current_weekly_used_percent), resetOf(row.weekly_end_time)
+    ));
   }
   if (balances.length === 0) {
     throw new Error("no quota windows");

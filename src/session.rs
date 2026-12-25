@@ -60,34 +60,33 @@ fn valid_value(value: &str) -> bool {
             .all(|b| b >= 0x21 && b < 0x7f && b != b';')
 }
 
-/// Validates a cookie blob coming from the shell. Only cookies declared by the
-/// script's `meta.cookies` (matching name and domain) survive validation.
+/// Filters a cookie blob coming from the shell down to cookies declared by the
+/// script's `meta.cookies` (matching name and domain). Other cookies are
+/// ignored so a WKWebView store can be passed as-is; declared cookies still have
+/// to be valid.
 pub fn validate(
     cookies: Vec<Cookie>,
     declared: &[(String, String)],
     now: i64,
 ) -> Result<Vec<Cookie>, &'static str> {
-    if cookies.len() > MAX_COOKIES {
-        return Err("too_many_cookies");
-    }
     let mut total = 0usize;
     let mut out: Vec<Cookie> = vec![];
     for mut cookie in cookies {
+        let Some(domain) = normalize_domain(&cookie.domain) else {
+            continue;
+        };
+        if !declared
+            .iter()
+            .any(|(name, allowed)| name == &cookie.name && domain_matches(&domain, allowed))
+        {
+            continue;
+        }
         if !valid_name(&cookie.name) || !valid_value(&cookie.value) {
             return Err("invalid_cookie");
         }
         total += cookie.value.len();
         if total > MAX_COOKIE_TOTAL {
             return Err("cookies_too_large");
-        }
-        let Some(domain) = normalize_domain(&cookie.domain) else {
-            return Err("invalid_cookie_domain");
-        };
-        if !declared
-            .iter()
-            .any(|(name, allowed)| name == &cookie.name && domain_matches(&domain, allowed))
-        {
-            return Err("undeclared_cookie");
         }
         cookie.domain = domain;
         if cookie.path.is_empty() || !cookie.path.starts_with('/') || cookie.path.len() > 256 {
@@ -99,6 +98,9 @@ pub fn validate(
         out.retain(|prior| {
             !(prior.name == cookie.name && prior.domain == cookie.domain && prior.path == cookie.path)
         });
+        if out.len() >= MAX_COOKIES {
+            return Err("too_many_cookies");
+        }
         out.push(cookie);
     }
     Ok(out)

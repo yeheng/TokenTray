@@ -4,10 +4,27 @@ import SwiftUI
 @MainActor
 final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
     enum Pane { case overview, usage, accounts }
+    enum OverviewItem: Identifiable {
+        case profile(Profile)
+        case source(Snapshot.Source)
+        var id: String {
+            switch self {
+            case .profile(let profile): return "profile:\(profile.id)"
+            case .source(let source): return "source:\(source.id)"
+            }
+        }
+    }
     @Published var pane = Pane.overview {
         didSet { draftKeys.removeAll() }
     }
     private let preferences: UserDefaults
+    private let credentials: CredentialStore
+    private let credentialQueue = DispatchQueue(label: "tokentray.credentials", qos: .utility)
+    @Published private(set) var savedKeys: Set<String> = []
+    @Published private(set) var savedSessions: Set<String> = []
+    private var sessionCache: [String: String] = [:]
+    private var credentialsLoaded = false
+    private var loginWindows: [String: BrowserLogin] = [:]
     @Published var profiles: [Profile] {
         didSet {
             if let data = try? JSONEncoder().encode(profiles) {
@@ -15,6 +32,10 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             }
         }
     }
+    @Published var overviewOrder: [String] {
+        didSet { preferences.set(overviewOrder, forKey: "overviewOrder") }
+    }
+    var draggingOverview: String?
     @Published var subscriptions: [String: Subscription] = [:] {
         didSet { setIcon() }
     }
@@ -25,22 +46,74 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         }
     }
 
-    init(preferences: UserDefaults = .standard) {
+    init(preferences: UserDefaults = .standard, credentials: CredentialStore = KeychainStore()) {
         self.preferences = preferences
+        self.credentials = credentials
         profiles = Profile.load(from: preferences)
+        overviewOrder = preferences.stringArray(forKey: "overviewOrder") ?? []
         sourceIDs = preferences.stringArray(forKey: "overviewSources") ?? []
         super.init()
     }
 
-    var overviewProfiles: [Profile] { profiles.filter(\.connected) }
     var catalog: [Snapshot.Source] {
-        snapshot?.accounts.flatMap(\.sources).filter { $0.secretLabel != nil || $0.id == "codex-rollout" } ?? []
+        snapshot?.accounts.flatMap(\.sources).filter {
+            $0.secretLabel != nil || $0.loginUrl != nil || $0.id == "codex-rollout"
+        } ?? []
+    }
+    private var resolvedOverviewOrder: [String] {
+        let known = profiles.map { "profile:\($0.id)" } + sourceIDs.map { "source:\($0)" }
+        let valid = Set(known)
+        var seen = Set<String>()
+        var order = overviewOrder.filter { valid.contains($0) && seen.insert($0).inserted }
+        for key in known where seen.insert(key).inserted { order.append(key) }
+        return order
     }
     var addedSources: [Snapshot.Source] {
         let sources = catalog
-        return sourceIDs.compactMap { id in sources.first { $0.id == id } }
+        return resolvedOverviewOrder.compactMap { key in
+            guard key.hasPrefix("source:") else { return nil }
+            let id = String(key.dropFirst("source:".count))
+            return sourceIDs.contains(id) ? sources.first { $0.id == id } : nil
+        }
+    }
+    var overviewItems: [OverviewItem] {
+        let profiles = Dictionary(self.profiles.filter(\.connected).map { ("profile:\($0.id)", $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        let sources = Dictionary(addedSources.map { ("source:\($0.id)", $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        return resolvedOverviewOrder.compactMap { key in
+            profiles[key].map(OverviewItem.profile) ?? sources[key].map(OverviewItem.source)
+        }
+    }
+    var overviewProfiles: [Profile] {
+        overviewItems.compactMap { item in
+            if case .profile(let profile) = item { return profile }
+            return nil
+        }
     }
     var overviewEmpty: Bool { overviewProfiles.isEmpty && addedSources.isEmpty }
+
+    private func setOverviewOrder(_ visible: [String]) {
+        let shown = Set(visible)
+        overviewOrder = visible + resolvedOverviewOrder.filter { !shown.contains($0) }
+    }
+
+    func moveOverview(_ id: String, to target: String) {
+        var visible = overviewItems.map(\.id)
+        guard let from = visible.firstIndex(of: id), let to = visible.firstIndex(of: target), from != to else { return }
+        visible.remove(at: from)
+        visible.insert(id, at: to)
+        setOverviewOrder(visible)
+    }
+
+    func shiftOverview(_ id: String, by offset: Int) {
+        var visible = overviewItems.map(\.id)
+        guard let from = visible.firstIndex(of: id) else { return }
+        let to = from + offset
+        guard visible.indices.contains(to) else { return }
+        visible.swapAt(from, to)
+        setOverviewOrder(visible)
+    }
 
     func addSource(_ source: Snapshot.Source) {
         guard !sourceIDs.contains(source.id), catalog.contains(where: { $0.id == source.id }) else { return }
@@ -49,7 +122,134 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
 
     func removeSource(_ id: String) {
         draftKeys[id] = nil
+        removeSecret(id)
+        removeSession(id)
         sourceIDs.removeAll { $0 == id }
+    }
+
+    nonisolated private static func secretAccount(_ source: String) -> String { "secret:\(source)" }
+    nonisolated private static func sessionAccount(_ source: String) -> String { "session:\(source)" }
+
+    func submitKey(_ source: Snapshot.Source, draft: String, done: @escaping (Bool) -> Void) {
+        let id = source.id
+        guard draft.utf8.allSatisfy({ $0 != 0 }) else { return }
+        draftKeys[id] = nil
+        let credentials = self.credentials
+        if draft.isEmpty {
+            guard savedKeys.contains(id) else { return }
+            credentialQueue.async {
+                let key = credentials.read(Self.secretAccount(id))
+                DispatchQueue.main.async {
+                    guard let key else {
+                        self.savedKeys.remove(id)
+                        self.problem = "无法从钥匙串读取密钥，请重新输入"
+                        done(false)
+                        return
+                    }
+                    done(self.send("refresh_source", source: id, key: key))
+                }
+            }
+            return
+        }
+        credentialQueue.async {
+            let saved = credentials.write(Self.secretAccount(id), draft)
+            DispatchQueue.main.async {
+                if saved { self.savedKeys.insert(id) }
+                let ok = self.send("refresh_source", source: id, key: draft)
+                if ok && !saved { self.problem = "已查询，但无法保存密钥到 macOS 钥匙串" }
+                done(ok)
+            }
+        }
+    }
+
+    func removeSecret(_ source: String) {
+        savedKeys.remove(source)
+        let credentials = self.credentials
+        credentialQueue.async { credentials.delete(Self.secretAccount(source)) }
+    }
+
+    func removeSession(_ source: String) {
+        savedSessions.remove(source)
+        sessionCache[source] = nil
+        _ = applySession(source: source, cookies: "[]")
+        let credentials = self.credentials
+        credentialQueue.async { credentials.delete(Self.sessionAccount(source)) }
+    }
+
+    func acceptSession(source: String, cookies: String) -> Bool {
+        guard let count = applySession(source: source, cookies: cookies), count > 0 else { return false }
+        let canonical = coreSession(source) ?? cookies
+        sessionCache[source] = canonical
+        savedSessions.insert(source)
+        let credentials = self.credentials
+        credentialQueue.async { _ = credentials.write(Self.sessionAccount(source), canonical) }
+        send("refresh_source", source: source)
+        return true
+    }
+
+    func login(_ source: Snapshot.Source, onSuccess: @escaping () -> Void) {
+        guard loginWindows[source.id] == nil else { return }
+        guard let flow = BrowserLogin(tray: self, source: source, onFinish: { [weak self] ok in
+            self?.loginWindows[source.id] = nil
+            if ok { onSuccess() }
+        }) else {
+            problem = "无法打开登录页面"
+            return
+        }
+        loginWindows[source.id] = flow
+        flow.open()
+    }
+
+    private func applySession(source: String, cookies: String) -> Int? {
+        guard let engine else { return nil }
+        struct Reply: Decodable { let error: String?; let count: Int? }
+        guard let data = try? takeJSON(tm_session_set(engine, source, cookies)),
+              let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return nil }
+        return reply.error == nil ? (reply.count ?? 0) : nil
+    }
+
+    private func coreSession(_ source: String) -> String? {
+        guard let engine, let data = try? takeJSON(tm_session_json(engine, source)) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func syncSessions(_ snapshot: Snapshot) {
+        for source in snapshot.accounts.flatMap(\.sources) where source.loginUrl != nil {
+            guard let json = coreSession(source.id), json != "[]", json != sessionCache[source.id] else {
+                continue
+            }
+            sessionCache[source.id] = json
+            savedSessions.insert(source.id)
+            let credentials = self.credentials
+            credentialQueue.async { _ = credentials.write(Self.sessionAccount(source.id), json) }
+        }
+    }
+
+    func loadCredentials() {
+        guard !credentialsLoaded, let snapshot else { return }
+        credentialsLoaded = true
+        let sources = snapshot.accounts.flatMap(\.sources)
+        let keyIDs = Set(sources.filter { $0.secretLabel != nil }.map(\.id))
+        let sessionIDs = Set(sources.filter { $0.loginUrl != nil }.map(\.id))
+        let credentials = self.credentials
+        credentialQueue.async {
+            let keys = keyIDs.filter { credentials.read(Self.secretAccount($0)) != nil }
+            let sessions = sessionIDs.compactMap { id in
+                credentials.read(Self.sessionAccount(id)).map { (id, $0) }
+            }
+            DispatchQueue.main.async {
+                self.savedKeys = keys
+                for (id, cookies) in sessions {
+                    if let count = self.applySession(source: id, cookies: cookies), count > 0 {
+                        self.savedSessions.insert(id)
+                        self.sessionCache[id] = self.coreSession(id) ?? cookies
+                    } else {
+                        let target = Self.sessionAccount(id)
+                        self.credentialQueue.async { credentials.delete(target) }
+                    }
+                }
+            }
+        }
     }
 
     var lastQuery: [String: Date] = [:]
@@ -59,7 +259,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     @Published var snapshot: Snapshot?
     @Published var problem: String?
     @Published var draftKeys: [String: String] = [:]
-    private var engine: OpaquePointer?
+    var engine: OpaquePointer?
     private var item: NSStatusItem!
     private let popover = NSPopover()
     private var expiry: Timer?
@@ -93,6 +293,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             name: NSWorkspace.didWakeNotification, object: nil)
         Timer.scheduledTimer(timeInterval: 30, target: self, selector: #selector(refresh), userInfo: nil, repeats: true)
         refresh()
+        loadCredentials()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -133,7 +334,9 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             item.button?.image = NSImage(systemSymbolName: icon, accessibilityDescription: summary)
             return
         }
-        let first = snapshot?.dashboard.widgets.first { sourceIDs.contains($0.source) }
+        let first = addedSources.compactMap { source in
+            self.snapshot?.dashboard.widgets.first { $0.source == source.id }
+        }.first
         let icon: String
         switch (first?.state, first?.severity) {
         case ("ok", "warn"): icon = "circle.lefthalf.filled"
@@ -152,6 +355,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             let view = try Snapshot.decode(takeJSON(tm_snapshot_json(engine)))
             snapshot = view
             problem = nil
+            syncSessions(view)
             let resets = view.accounts.flatMap(\.sources).flatMap(\.balances).compactMap(\.resetsAt)
             if let next = resets.filter({ $0 > view.generatedAt }).min() {
                 expiry = Timer.scheduledTimer(timeInterval: Double(next - view.generatedAt) / 1000,
@@ -170,8 +374,9 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         updateSubscriptions()
     }
 
-    func send(_ command: String, source: String? = nil, key: String? = nil) {
-        guard let engine else { return }
+    @discardableResult
+    func send(_ command: String, source: String? = nil, key: String? = nil) -> Bool {
+        guard let engine else { return false }
         do {
             struct Command: Encodable {
                 let schema_version = Snapshot.version
@@ -188,8 +393,10 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             }
             if result.error != nil { throw Snapshot.Failure.command("请求无效，请检查输入") }
             reload()
+            return true
         } catch {
             problem = error.localizedDescription
+            return false
         }
     }
 }
@@ -280,11 +487,24 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
     let keyed = initial.accounts.flatMap(\.sources).filter { $0.secretLabel != nil }
     precondition(keyed.first?.secretLabel == "Billing 只读密钥")
     precondition(keyed.contains { $0.id == "deepseek" && $0.secretLabel == "API Key" })
+    guard let cookie = HTTPCookie(properties: [
+        .name: "WorkosCursorSessionToken", .value: "test-only", .domain: "cursor.com",
+        .path: "/", .secure: "TRUE"
+    ]), let encoded = BrowserLogin.encode([cookie]) else {
+        fatalError("cookie encoding failed")
+    }
+    let cookieReply = try takeJSON(tm_session_set(engine, "cursor", encoded))
+    let cookieReplyText = String(decoding: cookieReply, as: UTF8.self)
+    precondition(cookieReplyText.contains("\"status\":\"ok\"") && cookieReplyText.contains("\"count\":1"),
+                 "unexpected reply: \(cookieReplyText)")
+    let cookieJar = try takeJSON(tm_session_json(engine, "cursor"))
+    precondition(String(decoding: cookieJar, as: UTF8.self).contains("WorkosCursorSessionToken"))
     MainActor.assumeIsolated {
         let suite = "TokenTray.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let tray = Tray(preferences: defaults)
+        let store = MemoryStore()
+        let tray = Tray(preferences: defaults, credentials: store)
         tray.snapshot = initial
         tray.profiles = [Profile(provider: .claude, name: "未完成")]
         precondition(tray.overviewEmpty)
@@ -298,16 +518,47 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         tray.pane = .accounts
         precondition(tray.draftKeys.isEmpty)
         tray.addSource(initial.accounts[0].sources[0])
-        let restored = Tray(preferences: defaults)
+        let restored = Tray(preferences: defaults, credentials: store)
         restored.snapshot = initial
         precondition(restored.overviewProfiles.count == 2)
         precondition(restored.addedSources.map(\.id) == ["credits", "codex-rollout"])
+        let work = restored.overviewProfiles[0].id, personal = restored.overviewProfiles[1].id
+        precondition(restored.overviewItems.map(\.id) ==
+            ["profile:\(work)", "profile:\(personal)", "source:credits", "source:codex-rollout"])
+        restored.moveOverview("source:codex-rollout", to: "profile:\(work)")
+        precondition(restored.overviewItems.map(\.id) ==
+            ["source:codex-rollout", "profile:\(work)", "profile:\(personal)", "source:credits"])
+        restored.shiftOverview("source:credits", by: -1)
+        precondition(restored.overviewItems.map(\.id) ==
+            ["source:codex-rollout", "profile:\(work)", "source:credits", "profile:\(personal)"])
+        let ordered = Tray(preferences: defaults, credentials: store)
+        ordered.snapshot = initial
+        precondition(ordered.overviewItems.map(\.id) == restored.overviewItems.map(\.id))
+        precondition(ordered.overviewProfiles.map(\.id) == [work, personal])
         restored.draftKeys["credits"] = "test"
         for id in restored.sourceIDs { restored.removeSource(id) }
         for profile in restored.profiles { restored.remove(profile.id) }
         precondition(restored.draftKeys.isEmpty && restored.overviewEmpty)
-        let removed = Tray(preferences: defaults)
+        let removed = Tray(preferences: defaults, credentials: store)
         precondition(removed.sourceIDs.isEmpty && removed.profiles.isEmpty)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        precondition(store.write("secret:siliconflow", "test-only"))
+        precondition(store.write("session:cursor", "[{\"name\":\"WorkosCursorSessionToken\",\"value\":\"test-only\",\"domain\":\"cursor.com\",\"path\":\"/\",\"expires_at\":\(now + 3_600_000)}]"))
+        let persisted = Tray(preferences: defaults, credentials: store)
+        persisted.engine = engine
+        persisted.snapshot = initial
+        persisted.loadCredentials()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        precondition(persisted.addedSources.isEmpty && persisted.savedKeys.contains("siliconflow"))
+        precondition(persisted.savedSessions.contains("cursor"))
+        let restoredJar = String(decoding: try! takeJSON(tm_session_json(engine, "cursor")), as: UTF8.self)
+        precondition(restoredJar.contains("WorkosCursorSessionToken"))
+        persisted.removeSecret("siliconflow")
+        persisted.removeSession("cursor")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        precondition(store.read("secret:siliconflow") == nil && store.read("session:cursor") == nil)
+        let clearedJar = String(decoding: try! takeJSON(tm_session_json(engine, "cursor")), as: UTF8.self)
+        precondition(clearedJar == "[]")
     }
     tm_engine_free(engine)
     print("Swift fixture, overview selection, version rejection and Rust ABI passed")

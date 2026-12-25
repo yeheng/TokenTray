@@ -7,7 +7,7 @@ struct Snapshot: Decodable {
     }
     struct Source: Decodable, Identifiable {
         let id, label, message, scope, health: String
-        let host, secretLabel: String?
+        let host, secretLabel, loginUrl: String?
         let fetchedAt: Int64?
         let fetching: Bool
         let balances: [Balance]

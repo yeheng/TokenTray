@@ -53,14 +53,9 @@ export function parse([res], ctx) {
   const resetText = payload.billingCycleEnd;
   let reset = typeof resetText === "string" ? Date.parse(resetText) : NaN;
   return {
-    balances: [{
-      id: "cycle",
-      kind: "quota",
-      label: "本月用量",
-      window: "monthly",
-      measure: { type: "percent", pct },
-      observed_at: ctx.now,
-      resets_at: Number.isFinite(reset) && reset > 0 ? reset : null
-    }]
+    balances: [quotaBalance(
+      ctx.now, "cycle", "本月用量", "monthly", pct,
+      Number.isFinite(reset) && reset > 0 ? reset : null
+    )]
   };
 }
