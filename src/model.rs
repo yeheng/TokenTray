@@ -113,25 +113,6 @@ pub fn defaults() -> Vec<Account> {
                 result: Err(Health::NoData),
             }],
         },
-        Account {
-            id: "openrouter".into(),
-            sources: vec![Source {
-                id: "credits".into(),
-                kind: "official".into(),
-                host: Some("openrouter.ai".into()),
-                scope: "unknown".into(),
-                label: "OpenRouter · 官方接口".into(),
-                adapter_version: 1,
-                stale_after: 10 * MINUTE,
-                secret_label: Some("Billing 只读密钥".into()),
-                login_url: None,
-                login_domains: vec![],
-                console_url: Some("https://openrouter.ai/activity".into()),
-                fetching: false,
-                fetched_at: None,
-                result: Err(Health::AuthRequired),
-            }],
-        },
     ]
 }
 

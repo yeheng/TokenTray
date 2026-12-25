@@ -8,7 +8,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     @Published var chart = UsageChart.Kind.bars
     @Published var snapshot: Snapshot?
     @Published var problem: String?
-    @Published var draftKey = ""
+    @Published var draftKeys: [String: String] = [:]
     private var engine: OpaquePointer?
     private var item: NSStatusItem!
     private let popover = NSPopover()
@@ -41,7 +41,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     }
 
     func popoverDidClose(_ notification: Notification) {
-        draftKey = ""
+        draftKeys.removeAll()
     }
 
     @objc private func toggle() {
@@ -90,10 +90,16 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     @objc private func clockTick() { reload() }
     @objc func refresh() { send("refresh_codex") }
 
-    func send(_ command: String, key: String? = nil) {
+    func send(_ command: String, source: String? = nil, key: String? = nil) {
         guard let engine else { return }
-        let json = #"{"schema_version":\#(Snapshot.version),"command":"\#(command)"}"#
         do {
+            struct Command: Encodable {
+                let schema_version = Snapshot.version
+                let command: String
+                let source: String?
+            }
+            let data = try JSONEncoder().encode(Command(command: command, source: source))
+            let json = String(decoding: data, as: UTF8.self)
             let reply = try takeJSON(tm_command_json(engine, json, key))
             struct Response: Decodable { let error: String?; let expected, received: Int? }
             let result = try JSONDecoder().decode(Response.self, from: reply)
@@ -145,6 +151,9 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] {
     guard let engine = tm_engine_new() else { fatalError("engine creation failed") }
     let initial = try Snapshot.decode(takeJSON(tm_snapshot_json(engine)))
     precondition(initial.accounts.prefix(2).map(\.id) == ["codex-local", "openrouter"] && initial.dashboard.widgets.isEmpty)
+    let keyed = initial.accounts.flatMap(\.sources).filter { $0.secretLabel != nil }
+    precondition(keyed.first?.secretLabel == "Billing 只读密钥")
+    precondition(keyed.contains { $0.id == "deepseek" && $0.secretLabel == "API Key" })
     tm_engine_free(engine)
     print("Swift fixture, version rejection and Rust ABI passed")
 } else {

@@ -1,6 +1,6 @@
 use super::*;
 use model::{MINUTE, Measure};
-use std::fs;
+use std::{fs, future::Future, pin::Pin};
 
 const NOW: i64 = 1735689660000;
 const LOG: &str = include_str!("../fixtures/rollout-sample.jsonl");
@@ -11,11 +11,71 @@ fn read(log: &str) -> Result<model::Observation, Health> {
     codex::read(&dir.path().canonicalize().unwrap(), NOW)
 }
 
+struct MockResponse<'a> {
+    status: u16,
+    body: &'a str,
+}
+
+impl policy::Transport for MockResponse<'_> {
+    fn send<'a>(
+        &'a self,
+        request: &'a policy::Authorized,
+    ) -> Pin<Box<dyn Future<Output = Result<policy::RawResponse, Health>> + Send + 'a>> {
+        assert_eq!(request.method, "GET");
+        assert!(!request.url.contains("test-only"));
+        if request.host == "openrouter.ai" {
+            assert_eq!(request.url, "https://openrouter.ai/api/v1/credits");
+        }
+        let auth = match request.host.as_str() {
+            "open.bigmodel.cn" => ("Authorization", "test-only"),
+            "cursor.com" => ("Cookie", "WorkosCursorSessionToken=test-only"),
+            _ => ("Authorization", "Bearer test-only"),
+        };
+        assert!(request.headers.contains(&(auth.0.into(), auth.1.into())));
+        Box::pin(async {
+            Ok(policy::RawResponse {
+                status: self.status,
+                headers: Default::default(),
+                set_cookies: vec![],
+                body: self.body.into(),
+            })
+        })
+    }
+}
+
+fn fetch(js: &str, status: u16, body: &str) -> Result<model::Observation, Health> {
+    let meta = script::load_meta(js).unwrap();
+    let cookies = meta
+        .cookies
+        .iter()
+        .map(|c| session::Cookie {
+            name: c.name.clone(),
+            domain: c.domain.clone(),
+            value: "test-only".into(),
+            ..Default::default()
+        })
+        .collect();
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(policy::fetch(
+            js,
+            &meta,
+            || NOW,
+            meta.secret().map(|_| "test-only"),
+            cookies,
+            &MockResponse { status, body },
+        ))
+        .result
+}
+
+const CREDITS: &str = include_str!("../scripts/openrouter.js");
+
 fn example() -> [Account; 2] {
-    let mut accounts = model::defaults();
+    let mut accounts = State::build().accounts;
+    accounts.truncate(2);
     accounts[0].sources[0].result = read(LOG);
-    accounts[1].sources[0].result =
-        openrouter::parse(include_bytes!("../fixtures/credits.json"), NOW);
+    accounts[1].sources[0].result = fetch(CREDITS, 200, include_str!("../fixtures/credits.json"));
     for account in &mut accounts {
         account.sources[0].fetched_at = Some(NOW)
     }
@@ -108,20 +168,117 @@ fn ignores_links_and_unrelated_files() {
 
 #[test]
 fn credit_is_exact_and_can_be_negative() {
-    let obs = openrouter::parse(
-        br#"{"data":{"total_credits":0.10,"total_usage":0.31}}"#,
-        NOW,
+    let obs = fetch(
+        CREDITS,
+        200,
+        r#"{"data":{"total_credits":0.10,"total_usage":0.31}}"#,
     )
     .unwrap();
     assert!(matches!(obs.measures[0],Measure::Credit{amount,..} if amount.to_string()=="-0.21"));
+    let precise = fetch(
+        CREDITS,
+        200,
+        r#"{"data":{"total_credits":9007199254740993.01,"total_usage":9007199254740993}}"#,
+    )
+    .unwrap();
+    assert!(matches!(precise.measures[0],Measure::Credit{amount,..} if amount.to_string()=="0.01"));
     for bad in [
+        "not JSON",
         r#"{"data":{"total_credits":1}}"#,
         r#"{"data":{"total_credits":1,"total_usage":-1}}"#,
     ] {
-        assert_eq!(
-            openrouter::parse(bad.as_bytes(), NOW).unwrap_err(),
-            Health::SchemaChanged
-        );
+        assert_eq!(fetch(CREDITS, 200, bad).unwrap_err(), Health::SchemaChanged);
+    }
+}
+
+#[test]
+fn scripts_request_and_parse_through_quickjs() {
+    let cases = [
+        (
+            "deepseek",
+            r#"{"balance_infos":[{"currency":"CNY","total_balance":"12.30"}]}"#,
+        ),
+        (
+            "siliconflow",
+            r#"{"status":true,"data":{"totalBalance":"12.30"}}"#,
+        ),
+        (
+            "moonshot",
+            r#"{"status":true,"data":{"available_balance":12.3}}"#,
+        ),
+        (
+            "minimax-coding-plan",
+            r#"{"model_remains":[{"model_name":"general","current_interval_used_percent":"25%"}]}"#,
+        ),
+        (
+            "glm-coding-plan",
+            r#"{"code":200,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":25}]}}"#,
+        ),
+        (
+            "kimi-coding",
+            r#"{"usages":{"limit_5h":{"used_ratio":0.25}}}"#,
+        ),
+        (
+            "cursor",
+            r#"{"individualUsage":{"plan":{"totalPercentUsed":25}}}"#,
+        ),
+    ];
+    let state = State::build();
+    assert_eq!(state.scripts.len(), BUILTINS.len());
+    for (id, body) in cases {
+        let obs = fetch(state.scripts[id].source, 200, body).unwrap();
+        match &obs.measures[..] {
+            [
+                Measure::Credit {
+                    amount, currency, ..
+                },
+            ] => assert_eq!(model::money(amount, currency), "¥12.30"),
+            [Measure::Quota { used, .. }] => assert_eq!(*used, 25.0),
+            _ => panic!("unexpected measures for {id}"),
+        }
+    }
+}
+
+#[test]
+fn next_can_finish_or_hit_the_step_limit() {
+    let body = include_str!("../fixtures/credits.json");
+    let twice = format!(
+        "{CREDITS}\nexport function next(rs) {{ return rs.length < 2 ? request() : null; }}"
+    );
+    assert!(fetch(&twice, 200, body).is_ok());
+    let forever = format!("{CREDITS}\nexport const next = request;");
+    assert_eq!(fetch(&forever, 200, body).unwrap_err(), Health::ScriptError);
+}
+
+#[test]
+fn scripts_cannot_move_credentials_or_follow_redirects() {
+    let meta = script::load_meta(CREDITS).unwrap();
+    let req = script::request(CREDITS, NOW).unwrap();
+    for url in [
+        "https://openrouter.ai/api/v1/keys",
+        "https://example.org/api/v1/credits",
+        "https://openrouter.ai/api/v1/credits?key={{secrets.billing}}",
+    ] {
+        let mut bad = req.clone();
+        bad.url = url.into();
+        assert!(matches!(
+            policy::authorize(&bad, &meta, Some("test-only"), &[], NOW),
+            Err(Health::ScriptError)
+        ));
+    }
+    let mut bad = req;
+    bad.headers
+        .insert("X-Other".into(), "{{secrets.billing}}".into());
+    assert!(matches!(
+        policy::authorize(&bad, &meta, Some("test-only"), &[], NOW),
+        Err(Health::ScriptError)
+    ));
+    for (status, health) in [
+        (302, Health::NetworkError),
+        (401, Health::AuthRequired),
+        (429, Health::RateLimited),
+    ] {
+        assert_eq!(fetch(CREDITS, status, "").unwrap_err(), health);
     }
 }
 
@@ -144,11 +301,30 @@ fn rejects_old_commands_and_unapproved_targets_before_io() {
                 "invalid_command"
             );
         }
+        assert_eq!(
+            engine.command(
+                br#"{"schema_version":4,"command":"refresh_source","source":"deepseek"}"#,
+                None
+            )["error"],
+            "secret_required"
+        );
         let raw = tm_snapshot_json(engine);
         let snapshot = CStr::from_ptr(raw).to_str().unwrap();
         assert!(!snapshot.contains("test-only"));
         assert!(!snapshot.contains("\"fetching\":true"));
         tm_string_free(raw);
+        let mut state = engine.state.lock().unwrap();
+        state.source_mut("credits").unwrap().fetching = true;
+        drop(state);
+        for command in [
+            r#"{"schema_version":4,"command":"query_credits"}"#,
+            r#"{"schema_version":4,"command":"refresh_source","source":"credits"}"#,
+        ] {
+            assert_eq!(
+                engine.command(command.as_bytes(), Some("test-only"))["status"],
+                "busy"
+            );
+        }
         tm_engine_free(ptr);
     }
 }

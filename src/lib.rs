@@ -1,6 +1,5 @@
 mod codex;
 mod model;
-mod openrouter;
 mod policy;
 mod script;
 mod session;
@@ -18,6 +17,7 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 
 const BUILTINS: &[(&str, &str)] = &[
+    ("credits", include_str!("../scripts/openrouter.js")),
     ("deepseek", include_str!("../scripts/deepseek.js")),
     ("siliconflow", include_str!("../scripts/siliconflow.js")),
     ("moonshot", include_str!("../scripts/moonshot.js")),
@@ -68,9 +68,14 @@ impl State {
     fn build() -> Self {
         let mut accounts = model::defaults();
         let mut scripts = HashMap::new();
-        for (fallback_id, js) in BUILTINS {
+        for &(fallback_id, js) in BUILTINS {
+            // Keep the v4 account/source pair openrouter/credits.
+            let account_id = match fallback_id {
+                "credits" => "openrouter",
+                id => id,
+            };
             match script::load_meta(js) {
-                Ok(meta) => {
+                Ok(meta) if meta.id == fallback_id => {
                     let host = meta
                         .operations
                         .first()
@@ -110,17 +115,16 @@ impl State {
                         }),
                     };
                     accounts.push(Account {
-                        id: id.clone(),
+                        id: account_id.into(),
                         sources: vec![source],
                     });
                     scripts.insert(id, BuiltinScript { source: js, meta });
                 }
-                Err(_) => {
-                    let id = (*fallback_id).to_string();
+                _ => {
                     accounts.push(Account {
-                        id: id.clone(),
+                        id: account_id.into(),
                         sources: vec![Source {
-                            id: id.clone(),
+                            id: fallback_id.into(),
                             kind: "internal".into(),
                             host: None,
                             scope: "unknown".into(),
@@ -174,7 +178,7 @@ impl Engine {
         match (cmd.command.as_str(), cmd.source.as_deref()) {
             ("refresh_codex", None) if key.is_none() => self.refresh_codex(),
             ("query_credits", None) if key.is_some_and(valid_secret) => {
-                self.query_credits(key.unwrap().to_string())
+                self.refresh_source("credits".into(), key.map(str::to_owned))
             }
             ("refresh_source", Some(source_id)) => {
                 self.refresh_source(source_id.to_string(), key.map(str::to_owned))
@@ -223,39 +227,6 @@ impl Engine {
         json!({"status":"started"})
     }
 
-    fn query_credits(&self, key: String) -> Value {
-        let state = self.state.clone();
-        {
-            let mut guard = state.lock().unwrap();
-            let Some(source) = guard.source_mut("credits") else {
-                return json!({"error":"invalid_command"});
-            };
-            if source.fetching {
-                return json!({"status":"busy"});
-            }
-            source.fetching = true;
-            // A new key may belong to a different account.
-            source.result = Err(Health::AuthRequired);
-            source.fetched_at = None;
-        }
-        let notify = self.notify;
-        self.runtime.spawn(async move {
-            let result = openrouter::query(key).await;
-            {
-                let mut guard = state.lock().unwrap();
-                if let Some(source) = guard.source_mut("credits") {
-                    source.fetching = false;
-                    source.fetched_at = Some(now());
-                    source.result = result;
-                }
-            }
-            if let Some(callback) = notify {
-                callback()
-            }
-        });
-        json!({"status":"started"})
-    }
-
     fn refresh_source(&self, source_id: String, key: Option<String>) -> Value {
         let state = self.state.clone();
         let (builtin, cookies, secret) = {
@@ -287,14 +258,12 @@ impl Engine {
             (builtin, cookies, secret)
         };
         let notify = self.notify;
-        let fallback_source = source_id.clone();
         self.runtime.spawn(async move {
-            let started = now();
             let initial = cookies.clone();
             let outcome = policy::fetch(
                 builtin.source,
                 &builtin.meta,
-                started,
+                now,
                 secret.as_deref(),
                 cookies,
                 &policy::ReqwestTransport,
@@ -302,13 +271,13 @@ impl Engine {
             .await;
             {
                 let mut guard = state.lock().unwrap();
-                if let Some(source) = guard.source_mut(&fallback_source) {
+                if let Some(source) = guard.source_mut(&source_id) {
                     source.fetching = false;
                     source.fetched_at = Some(now());
                     source.result = outcome.result;
                 }
                 if outcome.cookies != initial {
-                    guard.sessions.insert(fallback_source, outcome.cookies);
+                    guard.sessions.insert(source_id, outcome.cookies);
                 }
             }
             if let Some(callback) = notify {

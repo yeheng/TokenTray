@@ -64,9 +64,9 @@ struct Panel: View {
     }
 
     private func query(_ source: Snapshot.Source) {
-        guard !source.fetching, !tray.draftKey.isEmpty else { return }
-        tray.send("query_credits", key: tray.draftKey)
-        tray.draftKey = ""
+        guard !source.fetching, let key = tray.draftKeys.removeValue(forKey: source.id),
+              !key.isEmpty, !key.utf8.contains(0) else { return }
+        tray.send("refresh_source", source: source.id, key: key)
     }
 
     private func sourceSection(_ source: Snapshot.Source, rows: [Snapshot.Widget]) -> some View {
@@ -99,18 +99,20 @@ struct Panel: View {
                 let balance = source.balances.first { $0.id == row.balance }
                 metric(row, percent: balance?.measure?.pct, showTime: !sameTime)
             }
-            if source.id == "credits" {
+            if let label = source.secretLabel {
+                let draft = Binding(get: { tray.draftKeys[source.id] ?? "" },
+                                    set: { tray.draftKeys[source.id] = $0 })
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        SecureField("Billing 只读密钥", text: $tray.draftKey,
-                                    prompt: Text("Billing 只读密钥").foregroundColor(muted))
+                        SecureField(label, text: draft, prompt: Text(label).foregroundColor(muted))
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { query(source) }
                         Button("查询") { query(source) }
                             .buttonStyle(.bordered)
-                            .disabled(tray.draftKey.isEmpty || source.fetching)
+                            .disabled(draft.wrappedValue.isEmpty || source.fetching)
                     }.controlSize(.large)
-                    Text("仅本次查询 · 不保存密钥 · 作用域未核实").font(.callout).foregroundStyle(muted)
+                    Text(source.scope == "unknown" ? "仅本次查询 · 不保存密钥 · 作用域未核实" : "仅本次查询 · 不保存密钥")
+                        .font(.callout).foregroundStyle(muted)
                 }
             }
         }

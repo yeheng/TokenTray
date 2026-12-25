@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    str::FromStr,
     time::{Duration, Instant},
 };
 use url::Url;
@@ -174,7 +173,11 @@ fn validate_meta(meta: &mut Meta) -> Result<(), ScriptError> {
         return Err(ScriptError);
     }
     for secret in &meta.secrets {
-        if !token(&secret.id, 32) || secret.label.is_empty() || secret.label.chars().count() > 40 {
+        if !token(&secret.id, 32)
+            || secret.label.is_empty()
+            || secret.label.chars().count() > 40
+            || !matches!(secret.kind.as_str(), "" | "api_key")
+        {
             return Err(ScriptError);
         }
     }
@@ -351,7 +354,7 @@ pub fn next_request(
     let responses = serde_json::to_value(responses).map_err(|_| ScriptError)?;
     let ctx = json!({ "now": now });
     match run(source, now, "next", Some(&[responses, ctx]))? {
-        None => Ok(None),
+        None | Some(Json::Null) => Ok(None),
         Some(value) => serde_json::from_value(value).map(Some).map_err(|_| ScriptError),
     }
 }
@@ -400,7 +403,7 @@ fn valid_money(value: &Json, currency: &str) -> Option<Decimal> {
     {
         return None;
     }
-    Decimal::from_str(amount).ok()
+    Decimal::from_str_exact(amount).ok()
 }
 
 /// Validates script output. Structural conflicts (unknown window identity,
@@ -503,10 +506,17 @@ pub fn validate_output(value: Json, now: i64) -> Result<Observation, ()> {
                 if measure.get("type").and_then(Json::as_str) != Some("money") {
                     return Err(());
                 }
-                let Some(amount) = measure
-                    .get("amount")
-                    .and_then(|value| valid_money(value, currency))
-                else {
+                let amount = measure.get("amount").unwrap_or(&Json::Null);
+                let (amount, confidence) = if amount.is_object() {
+                    let total = valid_money(&amount["total"], currency);
+                    let spent = valid_money(&amount["spent"], currency)
+                        .filter(|v| !v.is_sign_negative());
+                    let delta = total.zip(spent).and_then(|(t, s)| t.checked_sub(s));
+                    (delta, "derived")
+                } else {
+                    (valid_money(amount, currency), "reported")
+                };
+                let Some(amount) = amount else {
                     hidden += 1;
                     continue;
                 };
@@ -516,7 +526,7 @@ pub fn validate_output(value: Json, now: i64) -> Result<Observation, ()> {
                     amount,
                     currency: currency.to_string(),
                     observed_at,
-                    confidence: "reported",
+                    confidence,
                 });
             }
             _ => {

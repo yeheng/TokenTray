@@ -148,6 +148,8 @@ pub fn authorize(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || forbidden_header(&lower)
+            || (value.contains("{{secrets.") && lower != "authorization")
+            || (value.contains("{{cookies.") && lower != "cookie")
             || !names.insert(lower)
         {
             return Err(Health::ScriptError);
@@ -245,11 +247,12 @@ pub struct FetchOutcome {
 pub async fn fetch<T: Transport>(
     source: &str,
     meta: &Meta,
-    now: i64,
+    clock: fn() -> i64,
     secret: Option<&str>,
     cookies: Vec<Cookie>,
     transport: &T,
 ) -> FetchOutcome {
+    let mut now = clock();
     let mut jar = cookies;
     let fail = |jar: Vec<Cookie>, health: Health| FetchOutcome {
         result: Err(health),
@@ -270,6 +273,7 @@ pub async fn fetch<T: Transport>(
             Ok(raw) => raw,
             Err(health) => return fail(jar, health),
         };
+        now = clock();
         let declared = meta.cookie_declarations();
         for header in &raw.set_cookies {
             session::apply_set_cookie(&mut jar, header, &authorized.host, &declared, now);

@@ -22,7 +22,7 @@
       "required": ["widgets"],
       "properties": {
         "token_usage": {"$ref": "#/$defs/usage"},
-        "widgets": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/widget"}}
+        "widgets": {"type": "array", "maxItems": 13, "items": {"$ref": "#/$defs/widget"}}
       }
     }
   },
@@ -68,6 +68,7 @@
         "scope": {"enum": ["unknown", "personal", "organization"]},
         "kind": {"enum": ["local", "official", "internal", "manual"]},
         "host": {"type": ["string", "null"]},
+        "secret_label": {"type": ["string", "null"], "minLength": 1, "maxLength": 40},
         "health": {"enum": ["ok", "no_data", "auth_required", "network_error", "read_error", "rate_limited", "schema_changed", "session_expired", "script_error"]},
         "message": {"type": "string"},
         "fetching": {"type": "boolean"},
@@ -90,7 +91,7 @@
       },
       "if": {"properties": {"kind": {"const": "quota"}}},
       "then": {
-        "properties": {"resets_at": {"$ref": "#/$defs/time"}},
+        "properties": {"resets_at": {"type": ["integer", "null"], "minimum": 0}},
         "if": {"properties": {"state": {"const": "no_data"}}},
         "then": {"properties": {"measure": {"type": "null"}}},
         "else": {"properties": {"measure": {

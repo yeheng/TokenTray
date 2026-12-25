@@ -196,6 +196,7 @@ export function parse([res], ctx) {     // 阶段二：只处理响应
 ```
 
 - **两阶段，脚本不做 I/O**：`request()` 返回请求描述，`parse()` 只拿响应。密钥、cookie、TLS、超时、重试、白名单全在 core 的策略层，core 注入的凭证不进 JS 堆。平台在响应体里返回的短期 token（如 CSRF）脚本看得到，但只能用于该来源获准的下一步操作。
+- **余额精度**：直接报告的余额用十进制字符串 `measure.amount`。需相减时，脚本返回 `amount: { total, spent }`，两项均为十进制字符串。OpenRouter 用 `JSON.parse` 回调的 `context.source` 保留原始数字，Rust 验证消耗非负并用 `Decimal` 计算差额，标记为 `derived`。
 - **多步请求**：后一步要用前一步的结果时（先取 CSRF 再调接口），脚本另外导出 `next(responses, ctx)`。core 每收到一个响应就调用一次：返回请求就继续，返回 `null` 就进入 `parse()`。最多 5 步，超过按 `script_error`。`next()` 和 `parse()` 的第一个参数都是响应数组 `[{status, headers, body}]`，单步脚本就是只有一项的数组。
 - **本地文件源**：`request()` 返回 `{ type: "file", glob }`，`glob` 必须在 `meta.paths` 里声明过。声明里同时写明只取哪些行和字段，core 逐行筛选后才交给脚本，日志里的对话内容不进 JS。内置读取器对路径、事件和字段设硬上限，脚本只能收窄。拒绝符号链接和越界路径。
 
@@ -220,7 +221,7 @@ export function parse([res], ctx) {     // 阶段二：只处理响应
 
 ### 6.2 沙箱与能力
 
-- **QuickJS**（`rquickjs` 0.15，MSRV 1.87，MIT [P]）：`Runtime` 单线程带锁，`loader` 可自定义模块解析（用来**禁掉远程 import**），`futures` 提供异步变体 [P]。
+- **QuickJS**：当前使用 `rquickjs` 0.14。Rust 通过 `include_str!` 内嵌 `scripts/*.js`，在 `src/lib.rs` 的 `BUILTINS` 注册。查询期间各阶段在阻塞工作线程中创建独立运行时，跨阶段数据通过参数传递。
 - 关闭：`fetch`、文件系统、定时器、`os`/`std` 原生模块、动态库模块（`dyn-load` 不启用）。只暴露 `JSON`、`Math`、`String`、`RegExp`、以及 `ctx`。
 - 限制：内存上限（`set_memory_limit`；启用 `rust-alloc` 或 `allocator` 特性时它不起作用，所以两个都不启用）、栈上限（`set_max_stack_size`）、**墙钟 200ms**（`set_interrupt_handler` 到期中断）、输入体积上限 2MB。
   - 大文件（rollout JSONL 几十 MB）不能整份丢给 JS：core 按 `meta.paths` 的声明流式筛选，只交出选中的字段（§6.1）。
@@ -425,14 +426,16 @@ show = "remaining"
 
 ## 10. 里程碑（macOS 优先）
 
-### 当前可运行范围（M0）
+### 当前可运行范围
 
 在安装 Rust 和 Xcode 命令行工具的 macOS 上运行 `make run`，或直接打开构建产物 `target/TokenTray.app`。应用仅出现在菜单栏。本地构建使用临时签名，尚未公证。
 
 - 每 30 秒和唤醒时刷新 Codex，点击刷新按钮也只读本机。按修改时间选取最近 12 个 rollout，每个最多读取末尾 2 MiB。取各文件最后一个包含默认额度组的事件，再按观测时间选最新一条。只识别 300 / 10080 分钟的窗口。超过一小时标陈旧，重置后隐藏数值。很长的非额度事件可能把有效记录挤出扫描范围。
-- 账号作用域暂为 `unknown`。本地历史可能来自上一个登录账号。OpenRouter 仅在点击「查询」或在密钥框按回车时联网，按总额度减总消耗计算美元余额，十分钟后标陈旧。输入仅限 Billing 只读管理密钥，客户端无法验证密钥是否被额外授权。提交查询或关闭面板都会清空密钥输入框。
+- 本机记录不区分登录账号。「用量」展示最近 1 或 3 小时的 Codex 本机 Token 增量，切换图表不会联网。
+- 「概览」按来源输入密钥，点击「查询」或按回车触发 `refresh_source`。OpenRouter、DeepSeek、SiliconFlow、Moonshot、MiniMax M Plan、GLM Coding Plan、Kimi Coding 共用 QuickJS 请求和解析流程。Rust 校验每步的 HTTPS 目标、方法和路径，向 Authorization 注入密钥，再用 reqwest 发送请求。提交时清空该来源的输入，关闭面板清空全部输入。OpenRouter 仅应使用 Billing 只读管理密钥，客户端无法核实实际权限。旧命令 `query_credits` 仍映射到 `credits`。
+- 当前仅加载内置脚本。Cursor 脚本可用模拟 Cookie 测试，菜单栏尚无登录入口。用户脚本和持久化授权仍在规划中。
 - `make test` 构建应用并执行离线测试。已有有效本机额度记录时，可运行 `target/TokenTray.app/Contents/MacOS/TokenTray --check-codex` 检查从读取、异步回调到 Swift 解码的完整路径，结果不打印个人用量。
-- 当前只支持固定来源及数字部件。额度用细条辅助显示已用比例，超额时保留真实百分比，窗口重置后隐藏细条。相同来源的时间文案一致时只显示一次。后文中的用户脚本、配置变更、持久化、会话认证、图表和编辑器按下表分期实现。
+- 额度用细条辅助显示已用比例，超额时保留真实百分比，窗口重置后隐藏细条。相同来源的时间文案一致时只显示一次。
 
 ### 计划与验收
 
