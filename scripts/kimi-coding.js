@@ -38,7 +38,7 @@ export function parse([res], ctx) {
   }
   function ratioWindow(entry) {
     if (!entry || typeof entry !== "object") return null;
-    const ratio = Number(entry.used_ratio);
+    const ratio = quotaNumber(entry.used_ratio);
     if (!Number.isFinite(ratio) || ratio < 0) return null;
     return { pct: ratio * 100, resetsAt: isoMs(entry.reset_time) };
   }
@@ -48,19 +48,19 @@ export function parse([res], ctx) {
     if (entry.window.duration !== 300 || entry.window.timeUnit !== "TIME_UNIT_MINUTE") continue;
     const detail = entry.detail;
     if (!detail || typeof detail !== "object") continue;
-    const limit = Number(detail.limit);
+    const limit = quotaNumber(detail.limit);
     let used;
-    if (detail.used !== undefined && detail.used !== null) used = Number(detail.used);
-    else if (detail.remaining !== undefined && detail.remaining !== null) used = limit - Number(detail.remaining);
+    if (detail.used != null) used = quotaNumber(detail.used);
+    else if (detail.remaining != null) used = limit - quotaNumber(detail.remaining);
     if (!Number.isFinite(limit) || limit <= 0 || used === undefined || !Number.isFinite(used) || used < 0) continue;
     if (fiveHour) throw new Error("duplicate 5h window");
-    fiveHour = { pct: used / limit * 100, resetsAt: isoMs(detail.resetTime || detail.reset_time) };
+    fiveHour = { pct: used / limit * 100, resetsAt: isoMs(detail.resetTime || detail.reset_time), derived: true };
   }
   if (!fiveHour) fiveHour = ratioWindow(usages.limit_5h);
   const monthly = ratioWindow(usages.limit_month_total) || ratioWindow(usages.limit_month_code);
   const balances = [];
   if (fiveHour) {
-    balances.push(quotaBalance(ctx.now, "5h", "5 小时窗口", "rolling_5h", fiveHour.pct, fiveHour.resetsAt));
+    balances.push(quotaBalance(ctx.now, "5h", "5 小时窗口", "rolling_5h", fiveHour.pct, fiveHour.resetsAt, fiveHour.derived));
   }
   if (monthly) {
     balances.push(quotaBalance(ctx.now, "month", "月窗口", "monthly", monthly.pct, monthly.resetsAt));

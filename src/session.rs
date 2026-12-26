@@ -134,7 +134,7 @@ pub fn apply_set_cookie(
     };
     let name = name.trim();
     let value = value.trim();
-    if !valid_name(name) || !valid_value(value) {
+    if !valid_name(name) {
         return false;
     }
     let Some(declared_domain) = declared
@@ -149,7 +149,7 @@ pub fn apply_set_cookie(
     let mut secure = false;
     let mut http_only = false;
     let mut expires_at = None;
-    let mut remove = false;
+    let mut max_age = None;
     for attr in parts {
         let Some((key, val)) = attr.split_once('=') else {
             match attr.trim().to_ascii_lowercase().as_str() {
@@ -176,17 +176,20 @@ pub fn apply_set_cookie(
             "httponly" => http_only = true,
             "max-age" => {
                 if let Ok(seconds) = val.parse::<i64>() {
-                    if seconds <= 0 {
-                        remove = true;
-                    } else {
-                        expires_at = Some(now.saturating_add(seconds.saturating_mul(1000)));
-                    }
+                    max_age = Some(now.saturating_add(seconds.saturating_mul(1000)));
                 }
+            }
+            "expires" => {
+                expires_at = chrono::DateTime::parse_from_rfc2822(val)
+                    .ok()
+                    .map(|date| date.timestamp_millis())
             }
             _ => {}
         }
     }
-    if !domain_matches(&domain, declared_domain) {
+    expires_at = max_age.or(expires_at);
+    let remove = expires_at.is_some_and(|at| at <= now);
+    if !domain_matches(&domain, declared_domain) || (!remove && !valid_value(value)) {
         return false;
     }
     let before = jar.len();

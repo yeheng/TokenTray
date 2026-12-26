@@ -4,7 +4,7 @@ import Security
 protocol CredentialStore: Sendable {
     func read(_ account: String) -> String?
     func write(_ account: String, _ value: String) -> Bool
-    func delete(_ account: String)
+    func delete(_ account: String) -> Bool
 }
 
 struct KeychainStore: CredentialStore {
@@ -41,8 +41,9 @@ struct KeychainStore: CredentialStore {
         return status == errSecSuccess
     }
 
-    func delete(_ account: String) {
-        SecItemDelete(query(account) as CFDictionary)
+    func delete(_ account: String) -> Bool {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
@@ -63,9 +64,10 @@ final class MemoryStore: CredentialStore, @unchecked Sendable {
         return true
     }
 
-    func delete(_ account: String) {
+    func delete(_ account: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         values.removeValue(forKey: account)
+        return true
     }
 }

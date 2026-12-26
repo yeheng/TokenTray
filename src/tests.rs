@@ -35,7 +35,7 @@ impl policy::Transport for MockResponse<'_> {
         Box::pin(async {
             Ok(policy::RawResponse {
                 status: self.status,
-                headers: Default::default(),
+                headers: [("retry-after".into(), "420".into())].into(),
                 set_cookies: vec![],
                 body: self.body.into(),
             })
@@ -233,7 +233,11 @@ fn scripts_request_and_parse_through_quickjs() {
                     amount, currency, ..
                 },
             ] => assert_eq!(model::money(amount, currency), "¥12.30"),
-            [Measure::Quota { used, .. }] => assert_eq!(*used, 25.0),
+            [
+                Measure::Quota {
+                    used, confidence, ..
+                },
+            ] => assert_eq!((*used, *confidence), (25.0, "reported")),
             _ => panic!("unexpected measures for {id}"),
         }
     }
@@ -352,6 +356,13 @@ fn local_window() {
 }
 
 #[test]
+fn quota_scan_skips_token_only_rows_and_accepts_escaped_keys() {
+    let mut log = LOG.replace("rate_limits", r"rate\u005flimits");
+    log.push_str("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n");
+    assert_eq!(read(&log).unwrap().measures.len(), 2);
+}
+
+#[test]
 fn older_schema_errors_do_not_hide_newer_valid_records() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -411,6 +422,9 @@ fn session_keeps_only_declared_cookies() {
         let stored = engine.session_json("cursor");
         assert!(stored.contains("WorkosCursorSessionToken"));
         assert!(!stored.contains("noise"));
+        let unrelated = r#"[{"name":"other","domain":"cursor.com","value":"noise"}]"#;
+        assert_eq!(engine.session_set("cursor", unrelated)["count"], 0);
+        assert_eq!(engine.session_json("cursor"), stored);
         assert_eq!(
             engine.session_set("deepseek", "[]"),
             json!({"error":"no_session_auth"})
@@ -427,3 +441,127 @@ fn session_keeps_only_declared_cookies() {
     }
 }
 
+#[test]
+fn rate_limit_deadline_and_reset_are_source_local() {
+    let meta = script::load_meta(CREDITS).unwrap();
+    let runtime = Builder::new_current_thread().build().unwrap();
+    for (status, expected) in [(429, Some(NOW + 420_000)), (401, None)] {
+        let outcome = runtime.block_on(policy::fetch(
+            CREDITS,
+            &meta,
+            || NOW,
+            Some("test-only"),
+            vec![],
+            &MockResponse { status, body: "" },
+        ));
+        assert_eq!(outcome.retry_at, expected);
+    }
+    let engine = Engine {
+        runtime,
+        state: Arc::new(Mutex::new(State::build())),
+        notify: None,
+    };
+    let cookie =
+        r#"[{"name":"WorkosCursorSessionToken","value":"test-only","domain":"cursor.com"}]"#;
+    assert_eq!(engine.session_set("cursor", cookie)["count"], 1);
+    // The current-thread runtime cannot poll the task before we remove it.
+    assert_eq!(
+        engine.refresh_source("cursor".into(), None)["status"],
+        "started"
+    );
+    let reset = br#"{"schema_version":4,"command":"reset_source","source":"cursor"}"#;
+    assert_eq!(engine.command(reset, None)["status"], "ok");
+    assert_eq!(engine.session_json("cursor"), "[]");
+    let mut state = engine.state.lock().unwrap();
+    assert!(state.requests.is_empty());
+    let cursor = state.source_mut("cursor").unwrap();
+    assert!(!cursor.fetching && cursor.fetched_at.is_none());
+    assert_eq!(cursor.result.as_ref().unwrap_err(), &Health::AuthRequired);
+    assert_eq!(cursor.cadence_ms, Some(300_000));
+    assert_eq!(
+        state.source_mut("kimi-coding").unwrap().cadence_ms,
+        Some(90_000)
+    );
+}
+
+#[test]
+fn quota_distinguishes_missing_values_from_zero() {
+    let state = State::build();
+    let cursor = state.scripts["cursor"].source;
+    let kimi = state.scripts["kimi-coding"].source;
+    let used = |js, body: &str| {
+        fetch(js, 200, body)
+            .ok()
+            .and_then(|obs| match obs.measures[0] {
+                Measure::Quota {
+                    used, confidence, ..
+                } => Some((used, confidence)),
+                _ => None,
+            })
+    };
+    assert_eq!(
+        used(
+            cursor,
+            r#"{"individualUsage":{"plan":{"totalPercentUsed":null,"used":80,"limit":100}}}"#
+        ),
+        Some((80., "derived"))
+    );
+    assert_eq!(
+        used(
+            kimi,
+            r#"{"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"remaining":10,"limit":100}}]}"#
+        ),
+        Some((90., "derived"))
+    );
+    for value in ["null", "false", r#""""#, r#"" ""#, "[]"] {
+        assert_eq!(
+            used(
+                cursor,
+                &format!(r#"{{"individualUsage":{{"plan":{{"totalPercentUsed":{value}}}}}}}"#)
+            ),
+            None
+        );
+        assert_eq!(
+            used(
+                kimi,
+                &format!(r#"{{"usages":{{"limit_5h":{{"used_ratio":{value}}}}}}}"#)
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        used(
+            kimi,
+            r#"{"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"used":"","limit":100}}]}"#
+        ),
+        None
+    );
+    assert_eq!(
+        used(
+            cursor,
+            r#"{"individualUsage":{"plan":{"totalPercentUsed":0}}}"#
+        ),
+        Some((0., "reported"))
+    );
+    assert_eq!(
+        used(kimi, r#"{"usages":{"limit_5h":{"used_ratio":"0"}}}"#),
+        Some((0., "reported"))
+    );
+}
+
+#[test]
+fn cookie_expiration_removes_the_saved_value() {
+    let declared = vec![("session".into(), "cursor.com".into())];
+    for deletion in [
+        "session=; Max-Age=0",
+        "session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    ] {
+        let mut jar = vec![];
+        let mut apply =
+            |header| session::apply_set_cookie(&mut jar, header, "cursor.com", &declared, NOW);
+        assert!(apply("session=old"));
+        assert!(!apply("session="));
+        assert!(apply(deletion));
+        assert!(jar.is_empty());
+    }
+}

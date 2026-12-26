@@ -50,9 +50,11 @@ struct Request {
 
 #[derive(Serialize, Debug)]
 struct Window {
+    id: String,
     title: String,
     used: f64,
     reset: Option<i64>,
+    derived: bool,
 }
 
 fn iso(v: &Value) -> Result<Option<i64>> {
@@ -64,12 +66,18 @@ fn iso(v: &Value) -> Result<Option<i64>> {
         .map_err(|_| FORMAT)
 }
 
-fn window(title: String, used: f64, reset: Option<i64>) -> Result<Window> {
+fn window(id: String, title: String, used: f64, reset: Option<i64>) -> Result<Window> {
     if !used.is_finite() || used < 0.0 || reset.is_some_and(|ts| !(1..=253402300799).contains(&ts))
     {
         return Err(FORMAT);
     }
-    Ok(Window { title, used, reset })
+    Ok(Window {
+        id,
+        title,
+        used,
+        reset,
+        derived: false,
+    })
 }
 
 fn codex(data: &Value) -> Result<Vec<Window>> {
@@ -89,12 +97,13 @@ fn codex(data: &Value) -> Result<Vec<Window>> {
             .as_i64()
             .filter(|m| (1..=525600).contains(m))
             .ok_or(FORMAT)?;
-        let title = quota_identity(minutes).1;
-        if result.iter().any(|w: &Window| w.title == title) {
+        let (id, title) = quota_identity(minutes);
+        if result.iter().any(|w: &Window| w.id == id) {
             return Err(FORMAT);
         }
         let reset = serde_json::from_value(w["resetsAt"].clone()).map_err(|_| FORMAT)?;
         result.push(window(
+            id,
             title,
             w["usedPercent"].as_f64().ok_or(FORMAT)?,
             reset,
@@ -103,7 +112,7 @@ fn codex(data: &Value) -> Result<Vec<Window>> {
     Ok(result)
 }
 
-fn claude(doc: &Value, time: i64) -> Result<Vec<Window>> {
+fn claude(doc: &Value, time: i64) -> Result<(Vec<Window>, i64)> {
     let cached = &doc["cachedUsageUtilization"];
     let id = doc["oauthAccount"]["accountUuid"]
         .as_str()
@@ -112,11 +121,11 @@ fn claude(doc: &Value, time: i64) -> Result<Vec<Window>> {
     if cached["accountUuid"] != id {
         return Err("no_data");
     }
-    let age = time
-        - cached["fetchedAtMs"]
-            .as_f64()
-            .filter(|n| *n >= 0.0)
-            .ok_or(FORMAT)? as i64;
+    let observed = cached["fetchedAtMs"]
+        .as_f64()
+        .filter(|n| *n >= 0.0)
+        .ok_or(FORMAT)? as i64;
+    let age = time - observed;
     if !(-30_000..=300_000).contains(&age) {
         return Err("stale");
     }
@@ -132,12 +141,13 @@ fn claude(doc: &Value, time: i64) -> Result<Vec<Window>> {
             continue;
         }
         result.push(window(
+            key.into(),
             title.into(),
             w["utilization"].as_f64().ok_or(FORMAT)?,
             iso(&w["resets_at"])?,
         )?);
     }
-    Ok(result)
+    Ok((result, observed))
 }
 
 // Grok Build ACP extension, xai-grok-shell/src/extensions/billing.rs.
@@ -147,10 +157,10 @@ fn grok(data: &Value) -> Result<Vec<Window>> {
         return Err("no_data");
     }
     let period = &c["currentPeriod"];
-    let title = match period["type"].as_str() {
-        Some("USAGE_PERIOD_TYPE_WEEKLY") => "周窗口",
-        Some("USAGE_PERIOD_TYPE_MONTHLY") => "月窗口",
-        _ => "订阅额度",
+    let (id, title) = match period["type"].as_str() {
+        Some("USAGE_PERIOD_TYPE_WEEKLY") => ("week", "周窗口"),
+        Some("USAGE_PERIOD_TYPE_MONTHLY") => ("month", "月窗口"),
+        _ => ("period", "订阅额度"),
     };
     let used = if c["creditUsagePercent"].is_null() {
         let limit = c["monthlyLimit"]["val"]
@@ -166,7 +176,9 @@ fn grok(data: &Value) -> Result<Vec<Window>> {
     } else {
         &period["end"]
     };
-    Ok(vec![window(title.into(), used, iso(reset)?)?])
+    let mut result = window(id.into(), title.into(), used, iso(reset)?)?;
+    result.derived = c["creditUsagePercent"].is_null();
+    Ok(vec![result])
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -266,9 +278,15 @@ impl Request {
             }
             Action::Refresh => {}
         }
-        let windows = match self.provider {
-            Provider::Codex => codex(&profile.run(&["app-server"], Some(&self.provider), 25)?)?,
-            Provider::Grok => grok(&profile.run(&["agent", "stdio"], Some(&self.provider), 25)?)?,
+        let (windows, observed) = match self.provider {
+            Provider::Codex => (
+                codex(&profile.run(&["app-server"], Some(&self.provider), 25)?)?,
+                now(),
+            ),
+            Provider::Grok => (
+                grok(&profile.run(&["agent", "stdio"], Some(&self.provider), 25)?)?,
+                now(),
+            ),
             Provider::Claude => {
                 let status = profile.run(&["auth", "status", "--json"], None, 12)?;
                 if status["loggedIn"] != true {
@@ -320,7 +338,7 @@ impl Request {
         if windows.is_empty() {
             return Err("no_data");
         }
-        Ok(json!({"status":"ok","windows":windows}))
+        Ok(json!({"status":"ok","windows":windows,"observed_at":observed,"fetched_at":now()}))
     }
 }
 

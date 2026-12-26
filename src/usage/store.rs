@@ -56,6 +56,7 @@ pub(super) fn open(home: &Path) -> Result<Connection, Health> {
             id BLOB NOT NULL, at INTEGER NOT NULL, models TEXT NOT NULL,
             output INTEGER NOT NULL, complete INTEGER NOT NULL,
             PRIMARY KEY(file,id));
+        CREATE INDEX IF NOT EXISTS events_file_time ON events(file,at);
         CREATE TEMP TABLE seen(file BLOB PRIMARY KEY);
     ",
     )?;
@@ -67,6 +68,7 @@ pub(super) fn sync(
     home: &Path,
     agent: &Agent,
     now: i64,
+    previous: Option<&History>,
 ) -> Result<History, Health> {
     let log = agent.jsonl().ok_or(Health::ReadError)?;
     let cutoff = now - RETENTION;
@@ -109,7 +111,41 @@ pub(super) fn sync(
         "DELETE FROM files WHERE app=?1 AND file NOT IN (SELECT file FROM seen)",
         [agent.id],
     )?;
-    tx.execute("DELETE FROM events WHERE at<=?1", [cutoff])?;
+    tx.execute(
+        "DELETE FROM events WHERE file IN (SELECT file FROM files) AND at<=?1",
+        [cutoff],
+    )?;
+    // A future event can become visible just as an older one expires, leaving the count unchanged.
+    let mut cursors = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT file,pos,modified,tail,
+                (SELECT count(*) FROM events WHERE file=f.file AND at<=?2),
+                (SELECT max(at) FROM events WHERE file=f.file AND at<=?2)
+             FROM files f WHERE app=?1 ORDER BY file",
+        )?;
+        let mut rows = stmt.query(params![agent.id, now])?;
+        while let Some(row) = rows.next()? {
+            cursors.extend(row.get::<_, Key>(0)?);
+            cursors.extend(row.get::<_, i64>(1)?.to_be_bytes());
+            cursors.extend(row.get::<_, i64>(2)?.to_be_bytes());
+            cursors.extend(row.get::<_, Key>(3)?);
+            cursors.extend(row.get::<_, i64>(4)?.to_be_bytes());
+            cursors.extend(
+                row.get::<_, Option<i64>>(5)?
+                    .unwrap_or_default()
+                    .to_be_bytes(),
+            );
+        }
+    }
+    let revision = Some(key(&cursors));
+    if let Some(previous) = previous.filter(|h| h.revision == revision) {
+        tx.commit()?;
+        return Ok(History {
+            fetched_at: now,
+            ..previous.clone()
+        });
+    }
     // Select the most complete version even when the CLI copied a log to an archive.
     let samples = tx.prepare("
         SELECT at,models FROM (
@@ -120,10 +156,11 @@ pub(super) fn sync(
         })?.map(|row| {
             let (at, models) = row?;
             Ok((at, serde_json::from_str(&models).map_err(|_|Health::ReadError)?))
-        }).collect::<Result<_,Health>>()?;
+        }).collect::<Result<Vec<_>,Health>>()?;
     tx.commit()?;
     Ok(History {
-        samples,
+        samples: samples.into(),
+        revision,
         fetched_at: now,
     })
 }
@@ -201,6 +238,8 @@ fn scan(
     let id = key(&[
         agent.id.as_bytes(),
         b"\0",
+        &agent.meta.version.to_be_bytes(),
+        &RETENTION.to_be_bytes(), // Longer retention needs a fresh scan, even at EOF.
         path.as_os_str().as_encoded_bytes(),
     ]
     .concat());

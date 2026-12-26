@@ -242,6 +242,18 @@ async fn blocking<T: Send + 'static>(
 pub struct FetchOutcome {
     pub result: Result<Observation, Health>,
     pub cookies: Vec<Cookie>,
+    pub retry_at: Option<i64>,
+}
+
+fn retry_at(value: &str, now: i64) -> Option<i64> {
+    let value = value.trim();
+    let at = match value.parse::<u32>() {
+        Ok(seconds) => now + i64::from(seconds) * 1000,
+        Err(_) => chrono::DateTime::parse_from_rfc2822(value)
+            .ok()?
+            .timestamp_millis(),
+    };
+    (at > now).then_some(at)
 }
 
 pub async fn fetch<T: Transport>(
@@ -257,6 +269,7 @@ pub async fn fetch<T: Transport>(
     let fail = |jar: Vec<Cookie>, health: Health| FetchOutcome {
         result: Err(health),
         cookies: jar,
+        retry_at: None,
     };
     let source_owned = source.to_string();
     let mut request = match blocking(move || script::request(&source_owned, now)).await {
@@ -279,7 +292,14 @@ pub async fn fetch<T: Transport>(
             session::apply_set_cookie(&mut jar, header, &authorized.host, &declared, now);
         }
         if let Some(health) = status_health(raw.status, meta) {
-            return fail(jar, health);
+            let mut outcome = fail(jar, health);
+            if raw.status == 429 {
+                outcome.retry_at = raw
+                    .headers
+                    .get("retry-after")
+                    .and_then(|v| retry_at(v, now));
+            }
+            return outcome;
         }
         let headers = raw
             .headers
@@ -318,5 +338,9 @@ pub async fn fetch<T: Transport>(
         Ok(value) => script::validate_output(value, now).map_err(|_| Health::SchemaChanged),
         Err(health) => Err(health),
     };
-    FetchOutcome { result, cookies: jar }
+    FetchOutcome {
+        result,
+        cookies: jar,
+        retry_at: None,
+    }
 }

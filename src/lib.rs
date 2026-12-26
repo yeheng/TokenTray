@@ -57,9 +57,23 @@ struct State {
     accounts: Vec<Account>,
     scripts: HashMap<String, BuiltinScript>,
     sessions: HashMap<String, Vec<session::Cookie>>,
+    requests: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 impl State {
+    fn reset_source(&mut self, id: &str) {
+        if let Some(task) = self.requests.remove(id) {
+            task.abort();
+        }
+        self.sessions.remove(id);
+        if let Some(source) = self.source_mut(id) {
+            source.fetching = false;
+            source.fetched_at = None;
+            source.retry_at = None;
+            source.result = Err(Health::AuthRequired);
+        }
+    }
+
     fn source_mut(&mut self, id: &str) -> Option<&mut Source> {
         self.accounts
             .iter_mut()
@@ -99,6 +113,8 @@ impl State {
                         scope: meta.scope().to_string(),
                         label: format!("{} · {kind}", meta.name),
                         adapter_version: meta.version,
+                        cadence_ms: Some(meta.cadence_ms.unwrap_or(300_000)),
+                        retry_at: None,
                         stale_after,
                         secret_label: meta.secret().map(|secret| secret.label.clone()),
                         login_url: meta.login.as_ref().map(|login| login.url.clone()),
@@ -132,6 +148,8 @@ impl State {
                             scope: "unknown".into(),
                             label: format!("{fallback_id} · 脚本错误"),
                             adapter_version: 1,
+                            cadence_ms: None,
+                            retry_at: None,
                             stale_after: 10 * MINUTE,
                             secret_label: None,
                             login_url: None,
@@ -151,6 +169,7 @@ impl State {
             accounts,
             scripts,
             sessions: HashMap::new(),
+            requests: HashMap::new(),
         }
     }
 }
@@ -191,6 +210,14 @@ impl Engine {
             ("refresh_source", Some(source_id)) => {
                 self.refresh_source(source_id.to_string(), key.map(str::to_owned))
             }
+            ("reset_source", Some(id)) if key.is_none() => {
+                let mut state = self.state.lock().unwrap();
+                if !state.scripts.contains_key(id) {
+                    return json!({"error":"invalid_source"});
+                }
+                state.reset_source(id);
+                json!({"status":"ok"})
+            }
             _ => json!({"error":"invalid_command"}),
         }
     }
@@ -198,7 +225,7 @@ impl Engine {
     fn refresh_local(&self, only: Option<&'static str>) -> Value {
         let state = self.state.clone();
         let quota = only.is_none_or(|id| id == usage::CODEX_ID);
-        {
+        let previous = {
             let mut guard = state.lock().unwrap();
             if guard.usage_fetching {
                 return json!({"status":"busy"});
@@ -207,7 +234,8 @@ impl Engine {
             if quota && let Some(source) = guard.source_mut(usage::CODEX_ID) {
                 source.fetching = true;
             }
-        }
+            guard.usage.clone()
+        };
         let notify = self.notify;
         self.runtime.spawn(async move {
             let (result, usage) = tokio::task::spawn_blocking(move || {
@@ -217,10 +245,12 @@ impl Engine {
                     Some(home) if quota => codex::read(&home.join(".codex/sessions"), time),
                     _ => Err(Health::ReadError),
                 };
-                (result, usage::read(home.as_deref(), time, only))
+                (result, usage::read(home.as_deref(), time, only, &previous))
             })
             .await
-            .unwrap_or_else(|_| (Err(Health::ReadError), usage::read(None, now(), only)));
+            .unwrap_or_else(|_| {
+                (Err(Health::ReadError), usage::read(None, now(), only, &usage::Histories::new()))
+            });
             {
                 let mut guard = state.lock().unwrap();
                 guard.usage_fetching = false;
@@ -240,8 +270,8 @@ impl Engine {
 
     fn refresh_source(&self, source_id: String, key: Option<String>) -> Value {
         let state = self.state.clone();
+        let mut guard = self.state.lock().unwrap();
         let (builtin, cookies, secret) = {
-            let mut guard = state.lock().unwrap();
             let Some(builtin) = guard.scripts.get(&source_id).cloned() else {
                 return json!({"error":"invalid_command"});
             };
@@ -269,7 +299,8 @@ impl Engine {
             (builtin, cookies, secret)
         };
         let notify = self.notify;
-        self.runtime.spawn(async move {
+        let id = source_id.clone();
+        let task = self.runtime.spawn(async move {
             let initial = cookies.clone();
             let outcome = policy::fetch(
                 builtin.source,
@@ -282,9 +313,19 @@ impl Engine {
             .await;
             {
                 let mut guard = state.lock().unwrap();
+                // A removed source may already have been added again with different credentials.
+                if !guard
+                    .requests
+                    .get(&source_id)
+                    .is_some_and(|task| task.id() == tokio::task::id())
+                {
+                    return;
+                }
+                guard.requests.remove(&source_id);
                 if let Some(source) = guard.source_mut(&source_id) {
                     source.fetching = false;
                     source.fetched_at = Some(now());
+                    source.retry_at = outcome.retry_at;
                     source.result = outcome.result;
                 }
                 if outcome.cookies != initial {
@@ -295,6 +336,7 @@ impl Engine {
                 callback()
             }
         });
+        guard.requests.insert(id, task);
         json!({"status":"started"})
     }
 
@@ -310,12 +352,17 @@ impl Engine {
         if declared.is_empty() {
             return json!({"error":"no_session_auth"});
         }
+        let clearing = cookies.is_empty();
         let valid = match session::validate(cookies, &declared, now()) {
             Ok(valid) => valid,
             Err(error) => return json!({"error":error}),
         };
         let count = valid.len();
-        guard.sessions.insert(source_id.to_string(), valid);
+        // A login window can report unrelated cookies before its session is ready.
+        if clearing || count > 0 {
+            guard.reset_source(source_id);
+            guard.sessions.insert(source_id.to_string(), valid);
+        }
         json!({"status":"ok","count":count})
     }
 
@@ -368,6 +415,14 @@ pub extern "C" fn tm_engine_new() -> *mut Engine {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tm_subscribe(engine: &mut Engine, callback: extern "C" fn()) {
     engine.notify = Some(callback);
+}
+
+/// # Safety
+/// Pass a live engine. Free the result once with tm_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tm_overview_json(engine: &Engine) -> *mut c_char {
+    let guard = engine.state.lock().unwrap();
+    encode(model::snapshot(&guard.accounts, now()))
 }
 
 /// # Safety

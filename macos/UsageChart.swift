@@ -10,6 +10,7 @@ struct UsageChart: View {
     let snapshot: Snapshot
     let muted, border: Color
     @State private var highlighted: Int?
+    @State private var showPricing = false
 
     private let colors: [Color] = [.jade, .cacheRead, .tokenOutput, .cacheWrite]
 
@@ -20,14 +21,31 @@ struct UsageChart: View {
     private func timeline(_ window: Snapshot.Window) -> some View {
         let end = Double(snapshot.generatedAt) / 1000
         let count = window.buckets.count
+        let changesOffset = window.period == .today && window.bucketStarts?.first.map {
+            TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: Double($0) / 1000))
+                != TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: end))
+        } == true
         func time(_ edge: Int, detail: Bool = false) -> String {
-            let seconds = Double((count - edge) * window.minutesPerBucket * 60)
-            let date = Date(timeIntervalSince1970: end - seconds)
+            let stamp: Double
+            if let starts = window.bucketStarts {
+                stamp = edge == count ? end : Double(starts[edge]) / 1000
+            } else {
+                stamp = end - Double((count - edge) * window.minutesPerBucket * 60)
+            }
+            let date = Date(timeIntervalSince1970: stamp)
+            if window.period == .month { return day(date) }
             let clock = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-            if window.hours > 24 && !detail { return day(date) }
-            return window.hours >= 24 ? day(date) + " " + clock : clock
+            if detail, changesOffset {
+                return clock + " " + date.formatted(.dateTime.timeZone(.specificName(.short)))
+            }
+            let hours = window.hours ?? 0
+            if hours > 24 && !detail { return day(date) }
+            return hours >= 24 ? day(date) + " " + clock : clock
         }
-        func interval(_ i: Int) -> String { "\(time(i, detail: true)) – \(time(i + 1, detail: true))" }
+        func interval(_ i: Int) -> String {
+            if window.period == .month { return time(i) }
+            return "\(time(i, detail: true)) – \(time(i + 1, detail: true))"
+        }
         let values = window.buckets
         let peak = values.indices.max(by: { values[$0] < values[$1] }) ?? 0
         let focus = min(highlighted ?? peak, count - 1)
@@ -87,11 +105,11 @@ struct UsageChart: View {
             HStack {
                 Text(time(0))
                 Spacer()
-                if count.isMultiple(of: 2) && window.hours != 24 {
+                if count > 2 && count.isMultiple(of: 2) && window.hours != 24 {
                     Text(time(count / 2))
                     Spacer()
                 }
-                Text(time(count))
+                if window.period != .month || count > 1 { Text(time(count)) }
             }.font(.caption).foregroundStyle(muted).padding(.leading, 28)
             HStack {
                 Text(highlighted == nil ? "峰值" : "时段").foregroundStyle(muted)
@@ -156,6 +174,16 @@ struct UsageChart: View {
         return "$" + amount.formatted(.number.precision(.fractionLength(2...4)))
     }
 
+    private func pricing(_ window: Snapshot.Window, asOf: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("估价依据").font(.headline)
+            Text("逐条采用日志记录的费用。缺少费用时，按模型的输入、缓存读写和输出单价估算。")
+            if let asOf { Text("内置 API 单价核对日期 " + asOf) }
+            if window.partial == true { Text("费用不完整的模型只统计 Token，不计入合计。") }
+            Text("估算仅供比较，实际费用以平台账单为准。")
+        }.font(.callout).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func models(_ window: Snapshot.Window) -> some View {
         VStack(spacing: 8) {
             HStack {
@@ -175,10 +203,16 @@ struct UsageChart: View {
                                 Text(model.tokens.formatted()).foregroundStyle(muted)
                                 Text(share, format: .percent.precision(.fractionLength(1)))
                                 if window.estimatedUsd != nil {
-                                    Text(price(model.estimatedUsd)).frame(minWidth: 62, alignment: .trailing)
+                                    Text(model.basis == .unpriced ? "—" : price(model.estimatedUsd))
+                                        .frame(minWidth: 62, alignment: .trailing)
                                 }
                             }.font(.callout)
-                            ProgressView(value: share).tint(colors[0]).accessibilityHidden(true)
+                            HStack(spacing: 8) {
+                                ProgressView(value: share).tint(colors[0]).accessibilityHidden(true)
+                                if let basis = model.basisLabel {
+                                    Text(basis).font(.caption).foregroundStyle(muted).frame(width: 62, alignment: .trailing)
+                                }
+                            }
                         }.accessibilityElement(children: .combine)
                     }
                 }
@@ -189,8 +223,8 @@ struct UsageChart: View {
     var body: some View {
         let sources = snapshot.dashboard.agents
         let usage = sources.first { $0.source == tray.localSource } ?? sources.first
-        let periods = usage?.allWindows.count == 2 ? [1, 3] : Snapshot.Window.durations
-        let window = usage?.allWindows.first { $0.hours == tray.hours }
+        let periods = usage?.periods ?? []
+        let window = periods.first { $0.id == tray.usagePeriod } ?? periods.first
         let fetching = snapshot.dashboard.usageFetching ?? false
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -201,11 +235,11 @@ struct UsageChart: View {
                 }.pickerStyle(.menu).labelsHidden().frame(width: 135)
                 Spacer(minLength: 2)
                 if fetching { ProgressView().controlSize(.small) }
-                Picker("最近", selection: $tray.hours) {
-                    ForEach(periods, id: \.self) { hours in
-                        Text(Snapshot.Window.label(hours)).tag(hours)
-                    }
-                }.pickerStyle(.menu).labelsHidden().frame(width: 138)
+                if let window {
+                    Picker("统计时段", selection: Binding(get: { window.id }, set: { tray.usagePeriod = $0 })) {
+                        ForEach(periods) { period in Text(period.label).tag(period.id) }
+                    }.pickerStyle(.menu).labelsHidden().frame(width: 138)
+                }
             }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 if let window, window.total > 0 {
@@ -215,7 +249,7 @@ struct UsageChart: View {
                     Spacer(minLength: 0)
                     Text(window.average).font(.callout).foregroundStyle(muted).monospacedDigit()
                         .multilineTextAlignment(.trailing).minimumScaleFactor(0.8)
-                        .help("按完整时段计算平均 Token 数，包含无记录的时段")
+                        .help(window.period == nil ? "按完整时段计算，包含无记录的时段" : "从本机零点或月初开始，包含当前未结束的时段和无记录的时段")
                 } else { Text("本机用量").font(.title3.weight(.semibold)) }
             }
             HStack {
@@ -228,7 +262,8 @@ struct UsageChart: View {
             }
             Group {
                 if let window, window.total > 0 {
-                    if tray.chart == .models { models(window) }
+                    if tray.chart == .models && showPricing { pricing(window, asOf: usage?.pricingAsOf) }
+                    else if tray.chart == .models { models(window) }
                     else if tray.chart == .pie { composition(window) }
                     else { timeline(window) }
                 } else if fetching {
@@ -245,7 +280,11 @@ struct UsageChart: View {
             HStack {
                 if (window?.total ?? 0) > 0 {
                     if tray.chart == .models {
-                        Text("费用估算 · 非账单").help("优先采用日志费用，缺失时按已知 API 单价估算")
+                        Button {
+                            showPricing.toggle()
+                        } label: {
+                            Label(showPricing ? "返回模型" : "估价依据", systemImage: showPricing ? "chevron.left" : "info.circle")
+                        }.buttonStyle(.plain).foregroundStyle(Color.jade)
                     } else {
                         Text(tray.chart == .pie ? "输入与输出构成" : "悬停或用方向键查看")
                     }
@@ -259,7 +298,7 @@ struct UsageChart: View {
                 Spacer()
                 if let stamp = window?.observedAt {
                     let last = Date(timeIntervalSince1970: Double(stamp) / 1000)
-                    if tray.hours > 24, let first = window?.firstObservedAt {
+                    if (window?.hours ?? 0) > 24 || window?.period == .month, let first = window?.firstObservedAt {
                         Text("记录 \(day(Date(timeIntervalSince1970: Double(first) / 1000))) – \(day(last))")
                             .help("时段内首末记录日期，部分日期可能没有日志")
                     } else { Text("末次记录 \(last, style: .time)") }
@@ -270,7 +309,7 @@ struct UsageChart: View {
         }
         .padding(.vertical, 16)
         .onChange(of: tray.localSource) { _ in highlighted = nil }
-        .onChange(of: tray.hours) { _ in highlighted = nil }
-        .onChange(of: tray.chart) { _ in highlighted = nil }
+        .onChange(of: tray.usagePeriod) { _ in highlighted = nil }
+        .onChange(of: tray.chart) { _ in highlighted = nil; showPricing = false }
     }
 }

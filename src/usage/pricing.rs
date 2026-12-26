@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const AS_OF: &str = "2026-12-25";
+
 // Standard API rates in USD thousandths per million. One tick is USD 10^-10 (Grok's native unit).
 // https://developers.openai.com/api/docs/pricing
 // https://platform.claude.com/docs/en/about-claude/pricing

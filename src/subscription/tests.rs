@@ -6,6 +6,16 @@ fn windows_require_an_identity_and_keep_overages() {
     let w = codex(&data).unwrap();
     assert_eq!(w[0].used, 102.);
     assert_eq!(w[0].title, "5 小时窗口");
+    assert_eq!(w[0].id, "5h");
+    let swapped = codex(&json!({"rateLimits":{
+        "primary":{"windowDurationMins":10080,"usedPercent":60},
+        "secondary":{"windowDurationMins":300,"usedPercent":102}
+    }}))
+    .unwrap();
+    assert_eq!(swapped[0].id, "week");
+    assert_eq!(swapped[1].id, w[0].id);
+    let same = json!({"windowDurationMins":300,"usedPercent":10});
+    assert!(codex(&json!({"rateLimits":{"primary":same,"secondary":same}})).is_err());
     assert!(codex(&json!({"rateLimits":{"limitId":"other"}})).is_err());
     assert!(codex(&json!({"rateLimits":{"primary":{"usedPercent":0}}})).is_err());
     let mut doc = json!({"oauthAccount":{"accountUuid":"work"},"cachedUsageUtilization":{
@@ -14,12 +24,16 @@ fn windows_require_an_identity_and_keep_overages() {
     assert!(claude(&doc, 1_000_000).is_err());
     doc["cachedUsageUtilization"]["accountUuid"] = json!("work");
     assert!(claude(&doc, 1_300_001).is_err());
-    let w = claude(&doc, 1_100_000).unwrap();
+    let (w, observed) = claude(&doc, 1_100_000).unwrap();
+    assert_eq!(observed, 1_000_000);
     assert_eq!(w.len(), 2);
     assert_eq!(w[0].reset, Some(1798761600));
     assert_eq!(w[1].used, 0.);
+    assert_eq!(w[1].id, "seven_day");
     let g = grok(&json!({"config":{"monthlyLimit":{"val":1000},"used":{"val":375}}})).unwrap();
     assert_eq!(g[0].used, 37.5);
+    assert!(g[0].derived);
+    assert_eq!(g[0].id, "period");
     assert!(grok(&json!({"config":{"creditUsagePercent":-2}})).is_err());
 }
 
@@ -136,6 +150,7 @@ fn claude_lifecycle_uses_only_the_selected_config() {
     req.action = Action::Refresh;
     let response = req.execute(&profile).unwrap();
     assert_eq!(response["windows"][0]["used"], 42.0);
+    assert!(response["observed_at"].as_i64().unwrap() <= response["fetched_at"].as_i64().unwrap());
     assert!(!response.to_string().contains("private"));
     req.action = Action::Logout;
     assert_eq!(req.execute(&profile).unwrap()["status"], "disconnected");

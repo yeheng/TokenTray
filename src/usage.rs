@@ -1,10 +1,11 @@
 // Only normalized counters, opaque identities and scan checkpoints leave the log reader.
 use crate::model::{Health, MINUTE};
 use agents::AGENTS;
+use chrono::{Datelike, Local, TimeZone};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 mod agents;
 mod js;
@@ -15,7 +16,8 @@ mod tests;
 
 const HOUR: i64 = 60 * MINUTE;
 const HOURS: [i64; 6] = [1, 3, 7, 24, 168, 720];
-const RETENTION: i64 = HOURS[HOURS.len() - 1] * HOUR;
+// A 31-day month can include a clock rollback.
+const RETENTION: i64 = 32 * 24 * HOUR;
 
 fn bucket_count(hours: i64) -> usize {
     match hours {
@@ -59,7 +61,7 @@ pub fn agent_id(id: &str) -> Option<&'static str> {
         .map(|agent| agent.id)
 }
 
-pub fn read(home: Option<&Path>, now: i64, only: Option<&str>) -> Histories {
+pub fn read(home: Option<&Path>, now: i64, only: Option<&str>, previous: &Histories) -> Histories {
     let mut cache = None;
     AGENTS
         .iter()
@@ -74,7 +76,8 @@ pub fn read(home: Option<&Path>, now: i64, only: Option<&str>) -> Histories {
                     .get_or_insert_with(|| store::open(home))
                     .as_mut()
                     .map_err(|e| *e)?;
-                store::sync(db, home, agent, now)
+                let prior = previous.get(agent.id).and_then(|h| h.as_ref().ok());
+                store::sync(db, home, agent, now, prior)
             });
             (agent.id, result)
         })
@@ -187,9 +190,27 @@ fn event_from_value(value: Value) -> Result<Event, Health> {
     })
 }
 
+#[derive(Clone)]
 pub struct History {
-    samples: Vec<(i64, Vec<Model>)>,
+    samples: Arc<[(i64, Vec<Model>)]>,
+    revision: Option<Key>,
     fetched_at: i64,
+}
+
+fn calendar_starts(now: i64, zone: &impl TimeZone) -> Option<[Vec<i64>; 2]> {
+    let today = zone.timestamp_millis_opt(now).single()?.date_naive();
+    let mut days = Vec::new();
+    for day in 1..=today.day() {
+        let date = today.with_day(day)?;
+        // Midnight can be skipped or repeated during a timezone transition.
+        let start = (0..1440).find_map(|minute| {
+            let local = date.and_hms_opt(minute / 60, minute % 60, 0)?;
+            zone.from_local_datetime(&local).earliest()
+        })?;
+        days.push(start.timestamp_millis());
+    }
+    let hours = (*days.last()?..=now).step_by(HOUR as usize).collect();
+    Some([hours, days])
 }
 
 impl History {
@@ -197,52 +218,84 @@ impl History {
         let start = now - hours * HOUR;
         let count = bucket_count(hours);
         let interval = hours * HOUR / count as i64;
+        let mut result = self.aggregate(now, count, |stamp| {
+            (stamp > start).then(|| ((stamp - start - 1) / interval) as usize)
+        })?;
+        result["hours"] = json!(hours);
+        Ok(result)
+    }
+
+    fn calendar_window(&self, now: i64, period: &str, starts: &[i64]) -> Result<Value, Health> {
+        let mut result = self.aggregate(now, starts.len(), |stamp| {
+            starts
+                .partition_point(|&start| start <= stamp)
+                .checked_sub(1)
+        })?;
+        result["period"] = json!(period);
+        result["bucket_starts"] = json!(starts);
+        Ok(result)
+    }
+
+    fn aggregate(
+        &self,
+        now: i64,
+        count: usize,
+        index: impl Fn(i64) -> Option<usize>,
+    ) -> Result<Value, Health> {
         let mut buckets = vec![0u64; count];
         let mut parts = [0u64; 4];
         let mut total = 0u64;
         let mut first_observed_at: Option<i64> = None;
         let mut observed_at = None;
         let mut by_model = std::collections::BTreeMap::new();
-        for &(stamp, ref models) in &self.samples {
-            if stamp <= start || stamp > now {
+        for &(stamp, ref models) in self.samples.iter() {
+            if stamp > now {
                 continue;
             }
-            let bucket = ((stamp - start - 1) / interval) as usize;
+            let Some(bucket) = index(stamp) else { continue };
             for model in models {
                 let delta = model.parts;
-                let (count, cost) = by_model.entry(&model.name).or_insert((0u64, Some(0u128)));
+                let (count, cost, logged, estimated) =
+                    by_model
+                        .entry(&model.name)
+                        .or_insert((0u64, Some(0u128), false, false));
                 for i in 0..4 {
                     total = total.checked_add(delta[i]).ok_or(Health::SchemaChanged)?;
                     *count += delta[i];
                     parts[i] += delta[i];
                     buckets[bucket] += delta[i];
                 }
-                let price = model
-                    .ticks
-                    .map(u128::from)
-                    .or_else(|| pricing::estimate(&model.name, delta, model.hour_writes));
+                let price = if let Some(ticks) = model.ticks {
+                    *logged = true;
+                    Some(u128::from(ticks))
+                } else {
+                    *estimated = true;
+                    pricing::estimate(&model.name, delta, model.hour_writes)
+                };
                 *cost = cost.and_then(|sum| sum.checked_add(price?));
             }
             first_observed_at = Some(first_observed_at.map_or(stamp, |t| t.min(stamp)));
             observed_at = observed_at.max(Some(stamp));
         }
         let mut rows: Vec<_> = by_model.into_iter().collect();
-        rows.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+        rows.sort_by_key(|(_, (count, ..))| std::cmp::Reverse(*count));
         let mut subtotal = None;
         let mut partial = false;
         let models: Vec<_> = rows
             .into_iter()
-            .map(|(name, (tokens, cost))| {
-                if let Some(ticks) = cost {
+            .map(|(name, (tokens, cost, logged, estimated))| {
+                let basis = if let Some(ticks) = cost {
                     *subtotal.get_or_insert(0u128) += ticks;
+                    if logged && estimated { "mixed" } else if logged { "log" } else { "rates" }
                 } else {
                     partial = true;
-                }
-                json!({"name":name,"tokens":tokens,"estimated_usd":cost.map(pricing::usd)})
+                    "unpriced"
+                };
+                json!({"name":name,"tokens":tokens,"estimated_usd":cost.map(pricing::usd),"basis":basis})
             })
             .collect();
         Ok(json!({
-            "hours": hours, "models": models, "estimated_usd": subtotal.map(pricing::usd),
+            "models": models, "estimated_usd": subtotal.map(pricing::usd),
             "partial": partial, "total": total, "buckets": buckets,
             "first_observed_at": first_observed_at, "observed_at": observed_at,
             "uncached": parts[0], "cached": parts[1], "output": parts[2], "cache_write": parts[3]
@@ -251,6 +304,7 @@ impl History {
 }
 
 pub fn view(histories: &Histories, now: i64) -> Vec<Value> {
+    let calendar = calendar_starts(now, &Local);
     AGENTS
         .iter()
         .map(|agent| {
@@ -260,7 +314,14 @@ pub fn view(histories: &Histories, now: i64) -> Vec<Value> {
                     .into_iter()
                     .map(|hours| h.window(now, hours))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(json!({"fetched_at":h.fetched_at,"windows":windows}))
+                let mut result = json!({"fetched_at":h.fetched_at,"windows":windows,"pricing_as_of":pricing::AS_OF});
+                if let Some([hours, days]) = &calendar {
+                    result["calendar_windows"] = json!([
+                        h.calendar_window(now, "today", hours)?,
+                        h.calendar_window(now, "month", days)?
+                    ]);
+                }
+                Ok(result)
             });
             let mut source = result.unwrap_or_else(|error| json!({"error":error,"windows":[]}));
             source["source"] = json!(agent.id);
@@ -274,6 +335,10 @@ pub fn view(histories: &Histories, now: i64) -> Vec<Value> {
 pub fn legacy(sources: &[Value]) -> Value {
     let project = |id: &str| {
         let mut source = sources.iter().find(|s| s["source"] == id)?.clone();
+        if let Some(object) = source.as_object_mut() {
+            object.remove("calendar_windows");
+            object.remove("pricing_as_of");
+        }
         if let Some(windows) = source["windows"].as_array_mut().filter(|w| w.len() > 2) {
             let extended = windows.split_off(2);
             source["extended_windows"] = Value::Array(extended);

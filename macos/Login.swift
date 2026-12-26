@@ -56,7 +56,7 @@ final class BrowserLogin: NSObject, NSWindowDelegate, WKHTTPCookieStoreObserver,
         guard !finished else { return }
         cookiesStore.getAllCookies { [weak self] cookies in
             DispatchQueue.main.async {
-                guard let self, !self.finished, let json = Self.encode(cookies),
+                guard let self, !self.finished, let json = Self.encode(cookies, domains: self.source.loginDomains ?? []),
                       self.tray.acceptSession(source: self.source.id, cookies: json) else { return }
                 self.finish(true)
             }
@@ -70,7 +70,7 @@ final class BrowserLogin: NSObject, NSWindowDelegate, WKHTTPCookieStoreObserver,
             DispatchQueue.main.async {
                 guard let self, !self.finished else { return }
                 var ok = false
-                if let json = Self.encode(cookies) {
+                if let json = Self.encode(cookies, domains: self.source.loginDomains ?? []) {
                     ok = self.tray.acceptSession(source: self.source.id, cookies: json)
                 }
                 self.finish(ok)
@@ -87,8 +87,13 @@ final class BrowserLogin: NSObject, NSWindowDelegate, WKHTTPCookieStoreObserver,
         onFinish(success)
     }
 
-    static func encode(_ cookies: [HTTPCookie]) -> String? {
-        let items = cookies.map { cookie in
+    func cancel() { finish(false) }
+
+    static func encode(_ cookies: [HTTPCookie], domains: [String]) -> String? {
+        let items = cookies.filter { cookie in
+            let domain = cookie.domain.lowercased().drop(while: { $0 == "." })
+            return domains.contains { domain == $0 || domain.hasSuffix("." + $0) }
+        }.map { cookie in
             StoredCookie(
                 name: cookie.name,
                 value: cookie.value,
@@ -99,7 +104,7 @@ final class BrowserLogin: NSObject, NSWindowDelegate, WKHTTPCookieStoreObserver,
                 expires_at: cookie.expiresDate.map { Int64($0.timeIntervalSince1970 * 1000) }
             )
         }
-        guard let data = try? JSONEncoder().encode(items) else { return nil }
+        guard !items.isEmpty, let data = try? JSONEncoder().encode(items) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 }

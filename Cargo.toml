@@ -7,7 +7,7 @@ edition = "2024"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 libc = "0.2"
 ring = "0.17"
 rusqlite = { version = "0.38", default-features = false, features = ["fallible_uint"] }

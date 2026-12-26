@@ -492,7 +492,11 @@ pub fn validate_output(value: Json, now: i64) -> Result<Observation, ()> {
                     used: pct,
                     resets_at,
                     observed_at,
-                    confidence: "reported",
+                    confidence: match entry.get("derived") {
+                        Some(Json::Bool(true)) => "derived",
+                        None | Some(Json::Bool(false)) => "reported",
+                        _ => return Err(()),
+                    },
                 });
             }
             "credit" => {

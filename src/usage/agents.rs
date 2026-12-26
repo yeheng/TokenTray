@@ -244,12 +244,14 @@ pub(super) fn sqlite(
 ) -> Result<History, Health> {
     use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
     let path = home.join(&config.path);
-    let mut history = History {
-        samples: vec![],
+    let mut samples = Vec::new();
+    let history = |samples: Vec<_>| History {
+        samples: samples.into(),
+        revision: None,
         fetched_at: now,
     };
     if !path.try_exists().map_err(|_| Health::ReadError)? {
-        return Ok(history);
+        return Ok(history(samples));
     }
     if !path.is_file() || path.canonicalize().map_err(|_| Health::ReadError)? != path {
         return Err(Health::ReadError);
@@ -290,8 +292,8 @@ pub(super) fn sqlite(
         state = next;
         if let Some(event) = event {
             let event = event_from_value(event)?;
-            history.samples.push((event.at, event.models));
+            samples.push((event.at, event.models));
         }
     }
-    Ok(history)
+    Ok(history(samples))
 }

@@ -23,8 +23,11 @@ struct Window {
 }
 
 fn event(line: &[u8]) -> Result<Option<(i64, serde_json::Value)>, Health> {
-    const TAG: &[u8] = br#""token_count""#;
-    if !line.windows(TAG.len()).any(|s| s == TAG) {
+    const TAG: &[u8] = br#""rate_limits""#;
+    const EVENT: &[u8] = br#""token_count""#;
+    if !line.windows(TAG.len()).any(|s| s == TAG)
+        && !(line.contains(&b'\\') && line.windows(EVENT.len()).any(|s| s == EVENT))
+    {
         return Ok(None);
     }
     // A writer can still be appending the last line.

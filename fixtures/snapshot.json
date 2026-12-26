@@ -7,6 +7,9 @@
       "sources": [
         {
           "id": "codex-rollout",
+          "cadence_ms": null,
+          "retry_at": null,
+          "stale_after_ms": 3600000,
           "kind": "local",
           "adapter_version": 1,
           "label": "Codex · 本机日志",
@@ -56,6 +59,9 @@
       "sources": [
         {
           "id": "credits",
+          "cadence_ms": 300000,
+          "retry_at": null,
+          "stale_after_ms": 600000,
           "kind": "official",
           "adapter_version": 1,
           "label": "OpenRouter · 官方接口",

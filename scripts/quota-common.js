@@ -1,4 +1,9 @@
 // Shared helpers injected before every built-in quota/balance script.
+function quotaNumber(value) {
+  if (typeof value === "number") return value;
+  return typeof value === "string" && /^[0-9]+(\.[0-9]+)?$/.test(value) ? Number(value) : NaN;
+}
+
 function bearerGet(url) {
   return {
     method: "GET",
@@ -33,10 +38,11 @@ function creditBalance(observedAt, amount, currency) {
   };
 }
 
-function quotaBalance(observedAt, id, label, window, pct, resetsAt) {
+function quotaBalance(observedAt, id, label, window, pct, resetsAt, derived = false) {
   return {
     id,
     kind: "quota",
+    derived,
     label,
     window,
     measure: { type: "percent", pct },

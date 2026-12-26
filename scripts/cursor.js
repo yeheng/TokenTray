@@ -42,8 +42,9 @@ export function parse([res], ctx) {
   if (!plan || typeof plan !== "object") {
     throw new Error("plan usage missing");
   }
-  let pct = Number(plan.totalPercentUsed);
-  if (!Number.isFinite(pct) || pct < 0) {
+  let pct = quotaNumber(plan.totalPercentUsed);
+  const derived = !Number.isFinite(pct) || pct < 0;
+  if (derived) {
     if (typeof plan.used === "number" && typeof plan.limit === "number" && plan.limit > 0) {
       pct = plan.used / plan.limit * 100;
     } else {
@@ -55,7 +56,7 @@ export function parse([res], ctx) {
   return {
     balances: [quotaBalance(
       ctx.now, "cycle", "本月用量", "monthly", pct,
-      Number.isFinite(reset) && reset > 0 ? reset : null
+      Number.isFinite(reset) && reset > 0 ? reset : null, derived
     )]
   };
 }

@@ -13,7 +13,7 @@ struct Profile: Codable, Identifiable {
     }
     var id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
     let provider: Provider
-    let name: String
+    var name: String
     var connected = false
     var automatic = false
     var expired = false
@@ -27,13 +27,20 @@ struct Profile: Codable, Identifiable {
 }
 
 struct Subscription: Decodable {
-    struct Window: Decodable {
+    struct Window: Decodable, Identifiable {
+        let id: String
         let title: String
         let used: Double
         let reset: TimeInterval?
+        let derived: Bool
     }
     let status: String
     var windows: [Window]?
+    var observedAt: Int64?
+    var fetchedAt: Int64?
+    var observed: Date? { observedAt.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+    var staleAt: Date? { observed?.addingTimeInterval(600) }
+    func isStale(at date: Date) -> Bool { staleAt.map { date >= $0 } ?? true }
     var busy: Bool { ["login", "refresh", "logout"].contains(status) }
     var message: String {
         switch status {
@@ -64,29 +71,53 @@ struct Subscription: Decodable {
             let request = Request(id: profile.id, action: action, provider: profile.provider)
             let data = try JSONEncoder().encode(request)
             let reply = try takeJSON(tm_subscription_json(String(decoding: data, as: UTF8.self)))
-            return try JSONDecoder().decode(Self.self, from: reply)
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(Self.self, from: reply)
         } catch { return Subscription(status: "read_error") }
     }
 }
 
 extension Tray {
+    func nameError(_ name: String, provider: Profile.Provider, except id: String? = nil) -> String? {
+        if name.isEmpty { return "请输入备注" }
+        if name.count > 24 { return "备注最多 24 个字" }
+        if profiles.contains(where: { $0.id != id && $0.provider == provider && $0.name == name }) {
+            return "同平台已有此备注"
+        }
+        return nil
+    }
+
+    func rename(_ id: String, to draft: String) -> Bool {
+        let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let index = profiles.firstIndex(where: { $0.id == id }),
+              nameError(name, provider: profiles[index].provider, except: id) == nil else { return false }
+        profiles[index].name = name
+        return true
+    }
+
     func updateSubscriptions(force: Bool = false) {
+        guard force || refreshInterval > 0 else { return }
         for profile in profiles where profile.connected && !profile.expired {
-            let due = Date().timeIntervalSince(lastQuery[profile.id] ?? .distantPast) >= 300
-            if force || (profile.automatic && due) { perform("refresh", profile) }
+            if force || (profile.automatic && history[profile.id, default: RefreshHistory()]
+                .due(at: Date(), cadence: 300, force: false)) { perform("refresh", profile) }
         }
     }
 
     func perform(_ action: String, _ profile: Profile) {
         let id = profile.id
         guard subscriptions[id]?.busy != true else { return }
+        if action == "refresh", history[id]?.due(at: Date(), cadence: 300, force: true) == false { return }
         subscriptions[id] = Subscription(status: action)
-        lastQuery[id] = Date()
         DispatchQueue.global(qos: .utility).async {
             let result = Subscription.run(profile, action)
             DispatchQueue.main.async {
                 guard let index = self.profiles.firstIndex(where: { $0.id == id }) else { return }
+                if action == "refresh" {
+                    self.history[id, default: RefreshHistory()].record(result.status, at: Date(), cadence: 300)
+                }
                 self.subscriptions[id] = result
+                if result.status == "ok" { self.checkAlerts() }
                 if action == "logout" {
                     if result.status == "disconnected" {
                         self.remove(id)
@@ -94,6 +125,8 @@ extension Tray {
                         self.subscriptions[id] = Subscription(status: "logout_failed")
                     }
                 } else if result.status == "connected" {
+                    self.forgetAlerts(for: "profile:\(id)")
+                    self.history[id] = nil
                     self.profiles[index].expired = false
                     self.profiles[index].connected = true
                     self.perform("refresh", self.profiles[index])
@@ -105,9 +138,10 @@ extension Tray {
     }
 
     func remove(_ id: String) {
+        clearOverviewSelection("profile:\(id)")
         profiles.removeAll { $0.id == id }
         subscriptions[id] = nil
-        lastQuery[id] = nil
+        history[id] = nil
     }
 }
 
@@ -119,9 +153,9 @@ struct KeyQuery: View {
     let onSubmit: () -> Void
 
     private func query() {
-        guard !source.fetching else { return }
+        guard !source.fetching, !tray.pendingKeys.contains(source.id) else { return }
         let draft = tray.draftKeys[source.id] ?? ""
-        guard !draft.isEmpty || tray.savedKeys.contains(source.id) else { return }
+        guard !draft.isEmpty || (tray.savedKeys.contains(source.id) && !tray.needsCredential(source)) else { return }
         tray.submitKey(source, draft: draft) { ok in
             if ok { onSubmit() }
         }
@@ -146,7 +180,7 @@ struct KeyQuery: View {
                 }
             }
         } else {
-            let saved = tray.savedKeys.contains(source.id)
+            let saved = tray.savedKeys.contains(source.id) && !tray.needsCredential(source)
             let draft = Binding(get: { tray.draftKeys[source.id] ?? "" }, set: { tray.draftKeys[source.id] = $0 })
             VStack(alignment: .leading, spacing: 6) {
                 Text(source.secretLabel ?? "API Key").fontWeight(.medium)
@@ -154,13 +188,21 @@ struct KeyQuery: View {
                     SecureField(source.secretLabel ?? "API Key", text: draft,
                                 prompt: Text(saved ? "已保存，可直接查询" : "粘贴密钥").foregroundColor(muted))
                         .textFieldStyle(.roundedBorder).onSubmit { query() }
-                    Button(button) { query() }.buttonStyle(.borderedProminent)
-                        .disabled((draft.wrappedValue.isEmpty && !saved) || source.fetching)
+                    if button == "查询" {
+                        Button { query() } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                        }.buttonStyle(.borderedProminent).help("查询并刷新").accessibilityLabel("查询")
+                            .disabled((draft.wrappedValue.isEmpty && !saved) || source.fetching)
+                    } else {
+                        Button(button) { query() }.buttonStyle(.borderedProminent)
+                            .disabled((draft.wrappedValue.isEmpty && !saved) || source.fetching)
+                    }
                 }.controlSize(.large)
                 HStack(spacing: 6) {
                     Text(saved ? "已保存到 macOS 钥匙串 · 留空使用已保存密钥" : "将保存到 macOS 钥匙串")
                     if source.scope == "unknown" { Text("· 作用域未核实") }
-                    if saved {
+                    if tray.savedKeys.contains(source.id) {
                         Spacer(minLength: 8)
                         Button("移除已保存的密钥") { tray.removeSecret(source.id) }
                             .buttonStyle(.link)
@@ -196,6 +238,12 @@ struct AccountRow: View {
     let muted: Color
     let managing: Bool
     @State private var removing = false
+    @State private var newName = ""
+    @State private var renaming = false
+
+    private func saveName() {
+        if tray.rename(profile.id, to: newName) { renaming = false }
+    }
 
     var body: some View {
         let id = profile.id
@@ -204,7 +252,12 @@ struct AccountRow: View {
         return VStack(alignment: .leading, spacing: managing ? 5 : 12) {
             HStack(spacing: 8) {
                 if !managing { ReorderHandle(tray: tray, target: "profile:\(id)") }
-                Text(profile.provider.name).font(.system(size: 15, weight: .semibold)).fixedSize()
+                if managing {
+                    Text(profile.provider.name).font(.system(size: 15, weight: .semibold)).fixedSize()
+                } else {
+                    OverviewTitle(tray: tray, target: "profile:\(id)", title: profile.provider.name)
+                        .fixedSize()
+                }
                 Text(profile.name).font(.callout).foregroundStyle(muted)
                     .lineLimit(1).truncationMode(.middle).help(profile.name)
                 Spacer(minLength: 0)
@@ -213,19 +266,25 @@ struct AccountRow: View {
                 } else {
                     if !profile.connected || profile.expired {
                         Button("重新登录") { tray.perform("login", profile) }.buttonStyle(.borderless).foregroundStyle(Color.jade)
-                    } else if !managing, reply.status == "ok", let stamp = tray.lastQuery[id] {
+                    } else if !managing, reply.status == "ok", let stamp = reply.observed {
                         Button { tray.perform("refresh", profile) } label: {
-                            Text("\(stamp, style: .time) 更新").monospacedDigit().font(.callout)
+                            Text("\(stamp, style: .time) 观测").monospacedDigit().font(.callout)
                                 .foregroundStyle(muted).fixedSize()
                         }.buttonStyle(.plain).help("刷新此账号").accessibilityHint("刷新此账号")
                     } else {
                         Button { tray.perform("refresh", profile) } label: {
                             Image(systemName: "arrow.clockwise").frame(width: 24, height: 24).contentShape(Rectangle())
                         }.buttonStyle(.plain).foregroundStyle(muted)
+                            .disabled(tray.history[id]?.due(at: Date(), cadence: 300, force: true) == false)
                             .help("刷新此账号").accessibilityLabel("刷新\(profile.name)")
                     }
                     if managing {
                         Menu {
+                            Button("修改备注…") {
+                                removing = false
+                                newName = profile.name
+                                renaming = true
+                            }
                             if profile.connected && !profile.expired {
                                 Button("重新登录") { tray.perform("login", profile) }
                                 Button(profile.automatic ? "暂停自动刷新" : "每 5 分钟自动刷新") {
@@ -235,13 +294,24 @@ struct AccountRow: View {
                                     }
                                 }
                             }
-                            Button("移除账号…", role: .destructive) { removing = true }
+                            Button("移除账号…", role: .destructive) { renaming = false; removing = true }
                         } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24) }
                             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("管理账号")
                     }
                 }
             }
-            if removing {
+            if renaming {
+                let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let error = tray.nameError(name, provider: profile.provider, except: id)
+                HStack {
+                    TextField("账号备注", text: $newName).textFieldStyle(.roundedBorder)
+                        .onSubmit(saveName).onExitCommand { renaming = false }
+                    Button("取消") { renaming = false }.buttonStyle(.borderless)
+                    Button("保存", action: saveName).buttonStyle(.borderedProminent)
+                        .disabled(error != nil || name == profile.name)
+                }
+                if let error { Text(error).font(.callout).foregroundStyle(Color.critical) }
+            } else if removing {
                 HStack {
                     Text("移除此账号？").font(.callout)
                     Spacer()
@@ -255,13 +325,16 @@ struct AccountRow: View {
             } else if managing && ["ok", "connected"].contains(reply.status) {
                 HStack(spacing: 6) {
                     Circle().fill(Color.jade).frame(width: 6, height: 6).accessibilityHidden(true)
-                    Text(profile.automatic ? "已连接 · 每 5 分钟刷新" : "已连接 · 手动刷新")
+                    Text(profile.automatic && tray.refreshInterval > 0 ? "已连接 · 每 5 分钟刷新" : "已连接 · 手动刷新")
                         .font(.callout).foregroundStyle(muted)
                 }
             } else if let windows = reply.windows, reply.status == "ok" {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     VStack(spacing: 12) {
-                        ForEach(windows, id: \.title) { w in
+                        if reply.isStale(at: context.date) {
+                            Text("数据陈旧，请刷新").font(.callout).foregroundStyle(muted)
+                        }
+                        ForEach(windows) { w in
                             let reset = w.reset.map(Date.init(timeIntervalSince1970:))
                             if let reset, reset <= context.date {
                                 HStack {
@@ -270,11 +343,14 @@ struct AccountRow: View {
                                     Text("已重置，请刷新").foregroundStyle(muted)
                                 }
                             } else {
-                                QuotaMeter(title: w.title, used: w.used, reset: reset.map(QuotaMeter.resetText) ?? "")
+                                QuotaMeter(title: w.title, used: w.used, reset: reset.map(QuotaMeter.resetText) ?? "",
+                                           stale: reply.isStale(at: context.date))
                             }
                         }
                     }
                 }
+            } else if reply.status == "rate_limited", let retry = tray.history[id]?.retry, retry > Date() {
+                Text("查询频繁，\(retry, style: .time) 后可重试").font(.callout).foregroundStyle(muted)
             } else {
                 Text(reply.message).font(.callout).foregroundStyle(muted)
             }
@@ -294,6 +370,7 @@ struct Accounts: View {
     @State private var name = ""
     @State private var automatic = true
     @State private var adding = false
+    @State private var editing: String?
 
     private var label: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasEntries: Bool { !tray.profiles.isEmpty || !tray.addedSources.isEmpty }
@@ -334,14 +411,14 @@ struct Accounts: View {
 
             switch choice {
             case .subscription(let provider):
-                let duplicate = tray.profiles.contains { $0.provider == provider && $0.name == label }
+                let error = tray.nameError(label, provider: provider)
                 HStack {
                     Text("备注")
                     TextField("备注", text: $name, prompt: Text("账号名称，最多 24 个字").foregroundColor(muted))
                         .textFieldStyle(.roundedBorder).controlSize(.large)
                         .onChange(of: name) { name = String($0.prefix(24)) }
                 }
-                if duplicate { Text("同平台已有此备注").font(.callout).foregroundStyle(Color.critical) }
+                if let error, !name.isEmpty { Text(error).font(.callout).foregroundStyle(Color.critical) }
                 Toggle("每 5 分钟自动查询额度", isOn: $automatic).toggleStyle(.checkbox)
                 Text("登录会打开浏览器。每个账号使用独立目录，终端中的账号保持不变。")
                     .foregroundStyle(muted).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -350,7 +427,7 @@ struct Accounts: View {
                     tray.profiles.append(profile)
                     finish()
                     tray.perform("login", profile)
-                }.buttonStyle(.borderedProminent).controlSize(.large).disabled(label.isEmpty || label.count > 24 || duplicate)
+                }.buttonStyle(.borderedProminent).controlSize(.large).disabled(error != nil)
             case .source(let id):
                 if let source = available.first(where: { $0.id == id }) {
                     if source.secretLabel != nil || source.loginUrl != nil {
@@ -385,8 +462,22 @@ struct Accounts: View {
                     HStack {
                         Text(source.label).font(.headline)
                         Spacer()
-                        Button("移除") { tray.removeSource(source.id) }.buttonStyle(.borderless).foregroundStyle(muted).disabled(source.fetching)
+                        if source.loginUrl != nil || source.secretLabel != nil {
+                            Button(editing == source.id ? "收起" : "管理") {
+                                tray.draftKeys.removeAll()
+                                editing = editing == source.id ? nil : source.id
+                            }.buttonStyle(.borderless)
+                        }
+                        Button("移除") {
+                            if editing == source.id { editing = nil }
+                            tray.removeSource(source.id)
+                        }.buttonStyle(.borderless).foregroundStyle(muted)
                     }.padding(.vertical, 16)
+                    if editing == source.id {
+                        KeyQuery(tray: tray, source: source, muted: muted, button: "查询") { editing = nil }
+                            .disabled(source.fetching || tray.pendingKeys.contains(source.id))
+                            .padding(.bottom, 12)
+                    }
                 }
             }
         }

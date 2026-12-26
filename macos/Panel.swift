@@ -104,26 +104,36 @@ private struct OverviewDrop: DropDelegate {
 
 private struct OverviewDropTarget: ViewModifier {
     @ObservedObject var tray: Tray
-    let target: String
+    let item: Tray.OverviewItem
 
     func body(content: Content) -> some View {
+        let target = item.id
         let ids = tray.overviewItems.map(\.id)
         let index = ids.firstIndex(of: target) ?? 0
         content
+            .id(target)
             .onDrop(of: [.text], delegate: OverviewDrop(tray: tray, target: target))
             .contextMenu {
+                Button(tray.detailID == target ? "收起来源详情" : "来源详情与菜单栏关注") {
+                    tray.detailID = tray.detailID == target ? nil : target
+                }
+                if tray.pin?.item == target {
+                    Button("取消菜单栏关注") { tray.pin = nil }
+                }
+                Divider()
                 Button("上移") { tray.shiftOverview(target, by: -1) }.disabled(index <= 0)
                 Button("下移") { tray.shiftOverview(target, by: 1) }.disabled(index >= ids.count - 1)
                 Divider()
                 Button("置顶") { if let first = ids.first { tray.moveOverview(target, to: first) } }.disabled(index <= 0)
                 Button("置底") { if let last = ids.last { tray.moveOverview(target, to: last) } }.disabled(index >= ids.count - 1)
             }
+        if tray.detailID == target { SourceDetails(tray: tray, item: item) }
     }
 }
 
 private extension View {
-    func overviewDropTarget(tray: Tray, target: String) -> some View {
-        modifier(OverviewDropTarget(tray: tray, target: target))
+    func overviewDropTarget(tray: Tray, item: Tray.OverviewItem) -> some View {
+        modifier(OverviewDropTarget(tray: tray, item: item))
     }
 }
 
@@ -164,16 +174,52 @@ struct Panel: View {
                 } else {
                     tray.updateSubscriptions(force: true)
                     if local { tray.send("refresh_codex") }
+                    tray.refreshSavedSources(force: true)
                 }
             } label: {
                 Image(systemName: "arrow.clockwise").frame(width: 30, height: 30).contentShape(Rectangle())
             }
             .disabled(usage ? tray.snapshot?.dashboard.usageFetching == true :
-                        !local && !tray.overviewProfiles.contains { !$0.expired })
+                        !local && !tray.overviewProfiles.contains { !$0.expired } && !tray.hasSavedSources)
             .buttonStyle(.plain).accessibilityLabel(refresh)
             .keyboardShortcut("r", modifiers: []).help("\(refresh) (R)")
             Menu {
                 Button("管理账号") { tray.pane = .accounts }
+                if tray.pin != nil {
+                    Button("取消菜单栏关注") { tray.pin = nil }
+                }
+                Divider()
+                Menu(tray.requestingAlerts ? "正在申请通知权限…" : "额度提醒 · " + tray.alerts.threshold.label) {
+                    ForEach(QuotaAlerts.Threshold.allCases, id: \.self) { threshold in
+                        Button {
+                            tray.setAlertThreshold(threshold)
+                        } label: {
+                            if threshold == tray.alerts.threshold {
+                                Label(threshold.label, systemImage: "checkmark")
+                            } else { Text(threshold.label) }
+                        }
+                    }
+                    Divider()
+                    Text("概览中各额度窗口分别提醒")
+                }.disabled(tray.requestingAlerts)
+                Menu("后台自动刷新间隔") {
+                    ForEach(Tray.refreshIntervals, id: \.self) { seconds in
+                        Button {
+                            tray.refreshInterval = seconds
+                        } label: {
+                            if tray.refreshInterval == seconds {
+                                Label(Tray.refreshLabel(seconds), systemImage: "checkmark")
+                            } else {
+                                Text(Tray.refreshLabel(seconds))
+                            }
+                        }
+                    }
+                    if !Tray.refreshIntervals.contains(tray.refreshInterval) {
+                        Divider()
+                        Button("当前：\(Tray.refreshLabel(tray.refreshInterval))") {}
+                            .disabled(true)
+                    }
+                }
                 Divider()
                 Button("退出 TokenTray") { NSApp.terminate(nil) }.keyboardShortcut("q")
             } label: {
@@ -187,25 +233,51 @@ struct Panel: View {
         let sameTime = rows.allSatisfy { $0.freshness == rows.first?.freshness }
         let local = source.id == "codex-rollout"
         let credential = source.secretLabel != nil || source.loginUrl != nil
+        let saved = source.loginUrl != nil ? tray.savedSessions.contains(source.id)
+            : source.secretLabel != nil && tray.savedKeys.contains(source.id)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 7) {
                 ReorderHandle(tray: tray, target: "source:\(source.id)")
-                Text(source.label).font(.headline).layoutPriority(1)
+                OverviewTitle(tray: tray, target: "source:\(source.id)", title: source.label)
+                    .layoutPriority(1)
                 Spacer(minLength: 0)
-                if source.fetching {
+                if source.fetching || tray.pendingKeys.contains(source.id) {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel(local ? "正在读取本机记录" : "正在查询余额")
+                } else if tray.needsCredential(source) && credential {
+                    if source.loginUrl != nil {
+                        Button("重新登录") { tray.login(source) { querying = nil } }.buttonStyle(.borderless)
+                    } else {
+                        Button(querying == source.id ? "取消" : "更新密钥") {
+                            tray.draftKeys.removeAll()
+                            querying = querying == source.id ? nil : source.id
+                        }.buttonStyle(.borderless)
+                    }
                 } else if credential {
-                    Button(querying == source.id ? "取消" : (source.loginUrl != nil ? "登录" : "查询")) {
-                        tray.draftKeys.removeAll()
-                        querying = querying == source.id ? nil : source.id
-                    }.buttonStyle(.borderless).foregroundStyle(Color.jade)
+                    Button {
+                        if saved {
+                            querying = nil
+                            tray.refreshSavedSource(source)
+                        } else {
+                            tray.draftKeys.removeAll()
+                            querying = querying == source.id ? nil : source.id
+                        }
+                    } label: {
+                        Image(systemName: querying == source.id ? "xmark" : "arrow.clockwise")
+                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(saved || querying == source.id ? Color.jade : .subdued)
+                        .disabled(saved && !tray.canRefresh(source, force: true))
+                        .help(saved ? "刷新" : source.loginUrl != nil ? "登录并刷新" : "查询")
+                        .accessibilityLabel(saved ? "刷新\(source.label)" :
+                            source.loginUrl != nil ? "登录\(source.label)" : "查询\(source.label)")
                 } else if sameTime, let time = rows.first?.freshness {
                     Text(time).font(.callout).foregroundStyle(Color.subdued).multilineTextAlignment(.trailing)
                 }
             }.help(source.host ?? "~/.codex/sessions")
 
-            if !source.message.isEmpty && !source.fetching && (source.fetchedAt != nil || source.health != "auth_required") {
+            if !source.fetching, source.health == "rate_limited", let retry = tray.history[source.id]?.retry, retry > Date() {
+                Text("查询频繁，\(retry, style: .time) 后可重试").font(.callout).foregroundStyle(Color.subdued)
+            } else if !source.message.isEmpty && !source.fetching && (source.fetchedAt != nil || source.health != "auth_required") {
                 let empty = source.health == "no_data" || source.health == "auth_required"
                 let message = local && source.health == "no_data"
                     ? "\(source.message)，使用 Codex 后可刷新" : source.message
@@ -236,6 +308,17 @@ struct Panel: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let message = tray.credentialProblem {
+                Label(message, systemImage: "key").foregroundStyle(Color.critical).padding(.top, 12)
+            }
+            if let message = tray.alertProblem {
+                HStack(alignment: .top) {
+                    Label(message, systemImage: "bell.slash").fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button { tray.alertProblem = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).accessibilityLabel("关闭提醒提示")
+                }.foregroundStyle(Color.caution).padding(.top, 12)
+            }
             if let message = tray.problem {
                 Label(message, systemImage: "exclamationmark.circle").foregroundStyle(Color.critical).padding(.top, 12)
             }
@@ -261,11 +344,11 @@ struct Panel: View {
                         switch item {
                         case .profile(let profile):
                             AccountRow(tray: tray, profile: profile, muted: .subdued, managing: false)
-                                .overviewDropTarget(tray: tray, target: item.id)
+                                .overviewDropTarget(tray: tray, item: item)
                         case .source(let source):
                             sourceSection(source, rows: tray.snapshot?.dashboard.widgets.filter {
                                 $0.source == source.id
-                            } ?? []).overviewDropTarget(tray: tray, target: item.id)
+                            } ?? []).overviewDropTarget(tray: tray, item: item)
                         }
                     }
                 }
@@ -279,7 +362,15 @@ struct Panel: View {
             Divider().overlay(Color.rule)
             ViewThatFits(in: .vertical) {
                 content
-                ScrollView { content }
+                ScrollViewReader { scroller in
+                    ScrollView { content }
+                        .onAppear {
+                            if let target = tray.detailID { scroller.scrollTo(target, anchor: .top) }
+                        }
+                        .onChange(of: tray.detailID) { target in
+                            if let target { scroller.scrollTo(target, anchor: .top) }
+                        }
+                }
             }
         }
         .frame(width: 340).frame(maxHeight: 420)

@@ -2,6 +2,10 @@ use super::*;
 use chrono::DateTime;
 use std::{fs, io::Write, path::PathBuf};
 
+fn read(home: Option<&Path>, now: i64, only: Option<&str>) -> Histories {
+    super::read(home, now, only, &Histories::new())
+}
+
 fn log_file(home: &Path, name: &str, body: &str) -> PathBuf {
     let path = home.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -326,6 +330,8 @@ fn models_survive_restarts_and_unknown_prices_make_a_partial_total() {
         .window(NOW, 1)
         .unwrap();
     assert_eq!(w["models"][0]["name"], "unknown");
+    assert_eq!(w["models"][0]["basis"], "unpriced");
+    assert_eq!(w["models"][1]["basis"], "rates");
     assert_eq!(w["models"][1]["tokens"], 6);
     assert_eq!(w["estimated_usd"], "0.0001288000");
     assert_eq!(w["partial"], true);
@@ -368,6 +374,7 @@ fn nested_codex_settings_and_grok_ticks_are_priced_once() {
     );
     let w = grok.unwrap().window(NOW, 1).unwrap();
     assert_eq!(w["estimated_usd"], "0.4000000000");
+    assert_eq!(w["models"][0]["basis"], "log");
     assert_eq!(w["models"][0]["tokens"], 5);
     fs::write(log, format!("{}\n", turn(true))).unwrap();
     let mut results = read(Some(&home), NOW, None);
@@ -375,6 +382,63 @@ fn nested_codex_settings_and_grok_ticks_are_priced_once() {
     let partial = grok.unwrap().window(NOW, 1).unwrap();
     assert_eq!(partial["estimated_usd"], Value::Null);
     assert_eq!(partial["partial"], true);
+}
+
+#[test]
+fn calendar_windows_include_local_midnight_and_retain_the_first_of_a_long_month() {
+    // NOW is Dec 31 at 23:00 in this zone. The 1st is outside the rolling 30 days.
+    let zone = chrono::FixedOffset::west_opt(3600).unwrap();
+    let [hours, days] = calendar_starts(NOW, &zone).unwrap();
+    assert_eq!(days.len(), 31);
+    assert_eq!(days[0], NOW - 743 * HOUR);
+    assert_eq!(hours.len(), 24);
+    assert_eq!(hours[0], days[30]);
+    let (_dir, home) = temp_home();
+    let ages = [743 * HOUR + 1, 743 * HOUR, 23 * HOUR + 1, 23 * HOUR, 0];
+    let rows: String = ages
+        .iter()
+        .enumerate()
+        .map(|(i, age)| event(*age, [i as u64 + 1, 0, 0], [1, 0, 0]))
+        .collect();
+    log_file(&home, CODEX, &rows);
+    let results = read(Some(&home), NOW, Some(CODEX_ID));
+    let h = results[CODEX_ID].as_ref().unwrap();
+    let month = h.calendar_window(NOW, "month", &days).unwrap();
+    assert_eq!(month["total"], 4);
+    assert_eq!(month["buckets"][0], 1);
+    assert_eq!(month["buckets"][29], 1);
+    assert_eq!(month["buckets"][30], 2);
+    let today = h.calendar_window(NOW, "today", &hours).unwrap();
+    assert_eq!(today["total"], 2);
+    assert_eq!(today["buckets"][0], 1);
+    assert_eq!(today["buckets"][23], 1);
+    assert_eq!(h.window(NOW, 720).unwrap()["total"], 3);
+    let [hours, days] = calendar_starts(NOW + HOUR, &zone).unwrap();
+    assert_eq!(hours, [NOW + HOUR]);
+    assert_eq!(days, hours);
+    assert_eq!(
+        h.calendar_window(NOW + HOUR, "today", &hours).unwrap()["total"],
+        0
+    );
+}
+
+#[test]
+fn logged_and_estimated_requests_for_the_same_model_are_counted_once() {
+    let models = [Some(0), Some(10), None].map(|ticks| Model {
+        name: "gpt-5.4".into(),
+        parts: [1, 0, 0, 0],
+        hour_writes: 0,
+        ticks,
+    });
+    let h = History {
+        samples: vec![(NOW, models.into())].into(),
+        revision: None,
+        fetched_at: NOW,
+    };
+    let w = h.calendar_window(NOW, "today", &[NOW]).unwrap();
+    assert_eq!(w["models"][0]["basis"], "mixed");
+    assert_eq!(w["total"], 3);
+    assert_eq!(w["estimated_usd"], "0.0000025010");
 }
 
 #[test]
@@ -574,6 +638,9 @@ fn catalog_drives_flat_windows_and_keeps_v4_compatible() {
     assert_eq!(results.len(), AGENTS.len());
     let agents = view(&results, NOW);
     for (entry, agent) in agents.iter().zip(AGENTS.iter()) {
+        assert_eq!(entry["calendar_windows"][0]["period"], "today");
+        assert_eq!(entry["calendar_windows"][1]["period"], "month");
+        assert_eq!(entry["pricing_as_of"], pricing::AS_OF);
         assert_eq!(entry["source"], agent.id);
         assert_eq!(entry["label"], agent.label);
         assert_eq!(
@@ -589,6 +656,63 @@ fn catalog_drives_flat_windows_and_keeps_v4_compatible() {
     }
     assert!(agent_id("../../unknown").is_none());
     let old = legacy(&agents);
+    assert!(old.get("calendar_windows").is_none());
     assert_eq!(old["windows"].as_array().unwrap().len(), 2);
     assert_eq!(old["other_sources"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn unchanged_cursors_reuse_samples_but_time_and_file_changes_invalidate_them() {
+    let (_dir, home) = temp_home();
+    let path = log_file(
+        &home,
+        CODEX,
+        &(event(RETENTION - MINUTE, [1, 0, 0], [1, 0, 0]) + &event(-MINUTE, [3, 0, 0], [2, 0, 0])),
+    );
+    let agent = AGENTS.iter().find(|a| a.id == CODEX_ID).unwrap();
+    let mut db = store::open(&home).unwrap();
+    let mut sync = |now, previous: Option<&History>| {
+        store::sync(&mut db, &home, agent, now, previous).unwrap()
+    };
+    let first = sync(NOW, None);
+    let idle = sync(NOW + 1, Some(&first));
+    assert!(Arc::ptr_eq(&first.samples, &idle.samples));
+    assert_eq!(idle.fetched_at, NOW + 1);
+    assert_eq!(idle.window(NOW + 1, 1).unwrap()["total"], 0);
+    let later = sync(NOW + MINUTE, Some(&idle));
+    assert_eq!(later.samples.len(), 1);
+    assert_eq!(later.window(NOW + MINUTE, 1).unwrap()["total"], 2);
+    append(&path, &event(0, [6, 0, 0], [3, 0, 0]));
+    let added = sync(NOW + MINUTE, Some(&later));
+    assert_eq!(added.window(NOW + MINUTE, 1).unwrap()["total"], 5);
+    fs::write(&path, event(0, [7, 0, 0], [7, 0, 0])).unwrap();
+    let replaced = sync(NOW + MINUTE, Some(&added));
+    assert_eq!(replaced.window(NOW + MINUTE, 1).unwrap()["total"], 7);
+    fs::remove_file(path).unwrap();
+    assert!(sync(NOW + MINUTE, Some(&replaced)).samples.is_empty());
+}
+
+#[test]
+fn parser_upgrade_rescans_unchanged_files() {
+    let (_dir, home) = temp_home();
+    log_file(&home, CODEX, &event(0, [1, 1, 1], [1, 1, 1]));
+    let mut db = store::open(&home).unwrap();
+    let agent = AGENTS.iter().find(|a| a.id == CODEX_ID).unwrap();
+    let mut next = Agent::load(agent.source).unwrap();
+    next.meta.version += 1;
+    let first = store::sync(&mut db, &home, agent, NOW, None).unwrap();
+    db.execute("DELETE FROM events", []).unwrap();
+    assert!(
+        store::sync(&mut db, &home, agent, NOW, Some(&first))
+            .unwrap()
+            .samples
+            .is_empty()
+    );
+    let rebuilt = store::sync(&mut db, &home, &next, NOW, Some(&first)).unwrap();
+    assert_eq!(rebuilt.window(NOW, 1), first.window(NOW, 1));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM files", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }

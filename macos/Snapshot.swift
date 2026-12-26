@@ -8,15 +8,39 @@ struct Snapshot: Decodable {
     struct Source: Decodable, Identifiable {
         let id, label, message, scope, health: String
         let host, secretLabel, loginUrl: String?
+        let loginDomains: [String]?
         let fetchedAt: Int64?
+        let cadenceMs, staleAfterMs, retryAt: Int64?
         let fetching: Bool
         let balances: [Balance]
+        let adapterVersion: Int
+        let consoleUrl: String?
+        var console: URL? {
+            guard let url = consoleUrl.flatMap(URL.init(string:)), url.scheme == "https",
+                  url.host != nil, url.user == nil, url.password == nil else { return nil }
+            return url
+        }
+        var scopeLabel: String {
+            if id == "codex-rollout" { return "本机记录，不区分账号" }
+            switch scope {
+            case "personal": return "个人"
+            case "organization": return "组织"
+            default: return "范围未核实"
+            }
+        }
+        var needsAuthorization: Bool {
+            health == "session_expired" || (health == "auth_required" && fetchedAt != nil)
+        }
+        var cadence: TimeInterval { Double(cadenceMs ?? 300_000) / 1000 }
     }
     struct Balance: Decodable {
+        enum Confidence: String, Decodable { case reported, derived }
         let id: String
         struct Measure: Decodable { let pct: Double? }
         let measure: Measure?
         let resetsAt: Int64?
+        let observedAt: Int64?
+        let confidence: Confidence
     }
     struct Dashboard: Decodable {
         let widgets: [Widget]
@@ -32,7 +56,10 @@ struct Snapshot: Decodable {
         let error: String?
         let windows: [Window]
         let extendedWindows: [Window]?
+        let calendarWindows: [Window]?
+        let pricingAsOf: String?
         var allWindows: [Window] { windows + (extendedWindows ?? []) }
+        var periods: [Window] { allWindows + (calendarWindows ?? []) }
         let otherSources: [TokenUsage]?
         var all: [TokenUsage] { [self] + (otherSources ?? []) }
         var name: String {
@@ -45,23 +72,40 @@ struct Snapshot: Decodable {
             }
         }
     }
-    struct Window: Decodable {
+    struct Window: Decodable, Identifiable {
+        enum Period: String, Decodable { case today, month }
         struct Model: Decodable {
+            enum Basis: String, Decodable { case log, rates, mixed, unpriced }
             let name: String
             let tokens: UInt64
             let estimatedUsd: String?
+            let basis: Basis?
+            var basisLabel: String? {
+                switch basis {
+                case .log: return "日志费用"
+                case .rates: return "内置单价"
+                case .mixed: return "日志与单价"
+                case .unpriced: return "未计价"
+                case nil: return nil
+                }
+            }
         }
         let models: [Model]?
         let partial: Bool?
         let estimatedUsd: String?
         static let durations = [1, 3, 7, 24, 168, 720]
-        static func label(_ hours: Int) -> String {
-            hours > 24 ? "最近 \(hours / 24) 天" : "最近 \(hours) 小时"
+        let hours: Int?
+        let period: Period?
+        let bucketStarts: [Int64]?
+        var id: String { period?.rawValue ?? String(hours ?? 0) }
+        var label: String {
+            guard let hours else { return period == .today ? "今天" : "本月" }
+            return hours > 24 ? "最近 \(hours / 24) 天" : "最近 \(hours) 小时"
         }
-        let hours: Int
         let firstObservedAt: Int64?
-        var minutesPerBucket: Int { hours * 60 / buckets.count }
+        var minutesPerBucket: Int { (hours ?? 0) * 60 / buckets.count }
         var bucketLabel: String {
+            if let period { return period == .month ? "每天" : "每小时" }
             switch minutesPerBucket {
             case 1440: return "每 24 小时"
             case 60: return "每小时"
@@ -69,8 +113,13 @@ struct Snapshot: Decodable {
             }
         }
         var average: String {
-            let (unit, count) = hours > 24 ? ("日均", hours / 24)
-                : hours > 3 ? ("每小时", hours) : ("每分钟", hours * 60)
+            let unit: String, count: Int
+            if let hours {
+                (unit, count) = hours > 24 ? ("日均", hours / 24)
+                    : hours > 3 ? ("每小时", hours) : ("每分钟", hours * 60)
+            } else {
+                (unit, count) = (period == .month ? "日均" : "每小时", buckets.count)
+            }
             let value = Double(total) / Double(count)
             return unit + " " + value.formatted(.number.precision(.fractionLength(0...1)))
         }
@@ -92,6 +141,7 @@ struct Snapshot: Decodable {
                 var sum: Decimal?
                 for model in models {
                     guard model.tokens > 0, !model.name.isEmpty, model.name.utf8.count <= 80 else { return false }
+                    if let basis = model.basis, (basis == .unpriced) != (model.estimatedUsd == nil) { return false }
                     if let cost = model.estimatedUsd {
                         guard let amount = Decimal(string: cost), amount >= 0 else { return false }
                         sum = (sum ?? 0) + amount
@@ -102,8 +152,16 @@ struct Snapshot: Decodable {
             if let firstObservedAt {
                 guard let observedAt, firstObservedAt <= observedAt else { return false }
             }
-            let count = [1: 12, 3: 12, 7: 14, 24: 24, 168: 7, 720: 30][hours]
-            return buckets.count == count && matches(buckets)
+            if let hours {
+                guard period == nil, bucketStarts == nil,
+                      buckets.count == [1: 12, 3: 12, 7: 14, 24: 24, 168: 7, 720: 30][hours] else { return false }
+            } else {
+                guard let period, let starts = bucketStarts, starts.count == buckets.count,
+                      (1...(period == .month ? 31 : 25)).contains(starts.count), starts[0] >= 0,
+                      zip(starts, starts.dropFirst()).allSatisfy({ $0 < $1 }),
+                      firstObservedAt.map({ $0 >= starts[0] }) ?? true else { return false }
+            }
+            return matches(buckets)
                 && matches([uncached, cached, output, cacheWrite ?? 0])
         }
         let observedAt: Int64?
@@ -135,8 +193,10 @@ struct Snapshot: Decodable {
         let header = try decoder.decode(Header.self, from: data)
         guard header.schemaVersion == version else { throw Failure.mismatch(header.schemaVersion) }
         let snapshot = try decoder.decode(Self.self, from: data)
-        let sourceIDs = snapshot.accounts.flatMap(\.sources).map(\.id)
-        guard Set(sourceIDs).count == sourceIDs.count else { throw Failure.invalidReference }
+        let sources = snapshot.accounts.flatMap(\.sources)
+        guard Set(sources.map(\.id)).count == sources.count,
+              sources.allSatisfy({ Set($0.balances.map(\.id)).count == $0.balances.count })
+        else { throw Failure.invalidReference }
         if let agents = snapshot.dashboard.agentUsage {
             guard !agents.isEmpty, Set(agents.map(\.source)).count == agents.count else {
                 throw Failure.invalidReference
@@ -148,9 +208,16 @@ struct Snapshot: Decodable {
                       agent.otherSources == nil, agent.extendedWindows == nil,
                       agent.windows.allSatisfy(\.valid),
                       agent.error == nil
-                        ? (agent.fetchedAt != nil && agent.windows.map(\.hours).sorted() == Window.durations)
+                        ? (agent.fetchedAt != nil && agent.windows.map(\.hours) == Window.durations.map(Optional.some))
                         : agent.windows.isEmpty
                 else { throw Failure.invalidReference }
+                if let calendar = agent.calendarWindows {
+                    guard agent.error == nil, calendar.map(\.period) == [.today, .month],
+                          calendar.allSatisfy({ $0.valid && ($0.bucketStarts?.last ?? .max) <= snapshot.generatedAt
+                              && ($0.observedAt ?? 0) <= snapshot.generatedAt }),
+                          calendar[0].bucketStarts?.first == calendar[1].bucketStarts?.last
+                    else { throw Failure.invalidReference }
+                }
             }
         } else if let usage = snapshot.dashboard.tokenUsage {
             guard usage.source == "codex-rollout",
@@ -159,15 +226,17 @@ struct Snapshot: Decodable {
                   usage.all.dropFirst().allSatisfy({ ["claude-code", "grok-build"].contains($0.source) && $0.otherSources == nil })
             else { throw Failure.invalidReference }
             for item in usage.all {
-                let hours = item.allWindows.map(\.hours).sorted()
-                guard item.allWindows.allSatisfy(\.valid),
-                      item.error == nil ? (item.windows.map(\.hours).sorted() == [1, 3]
+                let hours = item.allWindows.compactMap(\.hours).sorted()
+                guard item.calendarWindows == nil, item.allWindows.count == hours.count, item.allWindows.allSatisfy(\.valid),
+                      item.error == nil ? (item.windows.compactMap(\.hours).sorted() == [1, 3]
                             && (hours == [1, 3] || hours == Window.durations)) : hours.isEmpty
                 else { throw Failure.invalidReference }
             }
         }
+        var seen = [String: Set<String>]()
         for widget in snapshot.dashboard.widgets {
-            guard let account = snapshot.accounts.first(where: { $0.id == widget.account }),
+            guard seen[widget.source, default: []].insert(widget.balance).inserted,
+                  let account = snapshot.accounts.first(where: { $0.id == widget.account }),
                   let source = account.sources.first(where: { $0.id == widget.source }),
                   source.balances.contains(where: { $0.id == widget.balance })
             else { throw Failure.invalidReference }
