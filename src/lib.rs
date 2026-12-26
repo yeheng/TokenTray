@@ -249,7 +249,10 @@ impl Engine {
             })
             .await
             .unwrap_or_else(|_| {
-                (Err(Health::ReadError), usage::read(None, now(), only, &usage::Histories::new()))
+                (
+                    Err(Health::ReadError),
+                    usage::read(None, now(), only, &usage::Histories::new()),
+                )
             });
             {
                 let mut guard = state.lock().unwrap();

@@ -128,6 +128,7 @@
 - 同一远程来源同时最多一个请求。本机统计共用一次扫描，重复命令返回 `busy`。钥匙串读取期间也合并同一来源的刷新。
 - 移除来源使排队中的钥匙串回调失效，关闭对应登录窗。命令 `reset_source` 只接受内置远程来源 ID，不接受密钥。核心取消该来源的任务并清除结果、会话与重试时间，任务提交前核对身份。取消无法撤回已发出的请求。
 - 观测更新后核心通知 Swift 读取新快照。面板打开、唤醒、陈旧和重置边界都会重新计算显示状态。关闭自动刷新仍会读取内存快照。
+- 后台、概览和账号页使用 `tm_overview_json`，只读取额度与余额。切到「用量」或重新打开该页时，立即通过 `tm_snapshot_json` 计算完整时段。两个接口都返回 v4 快照，使用相同的字符串释放方式。
 
 ### 4.2 边界
 
@@ -452,6 +453,7 @@ show = "remaining"
 - `calendar_windows` 是 `agent_usage` 的可选扩展，按 `today`、`month` 返回。每项用 `period` 和 `bucket_starts` 表示自然时段和逐段起始毫秒时间戳，其他统计字段与滚动窗口一致。旧快照仍可显示原有时段。
 - 本机用量的来源声明、行筛选字段和解析都在 `scripts/usage/*.js`。脚本导出 `meta` 与 `decode(state, row, ctx)`：`meta` 声明根目录、文件名、预筛标签、允许交给脚本的字段、时间字段以及是否用完整记录替换部分记录；JSONL 来源由 `store.rs` 逐行预筛并按 `pick` 裁剪后再交给 JS，日志里的对话内容不进 JS。`state` 是逐文件持久的扫描游标，`decode` 返回新的游标和归一化事件或 `null`。Rust 校验事件结构、时间范围、模型名和四类互斥 Token 计数，再交给 `store.rs` 做滚动扫描、去重和增量缓存。ZCode 的 SQLite 查询仍由 Rust 只读执行，列映射和校验在同样接口的 JS 中完成。菜单、图表、八档统计和估价逻辑共用同一份结果。
 - `target/TokenTray.app/Contents/MacOS/TokenTray --check-local` 检查所有注册来源的刷新、回调和窗口解码。
+- JSONL 扫描仍检查路径、文件大小、修改时间和已读尾部。若文件游标、可见事件数和最新可见事件时间均未变化，复用内存中的去重结果。过期和未来记录同时改变可见范围时，即使总条数不变也会重新计算。时间窗口随当前时刻移动。
 
 | 来源 | 默认路径 | 计数规则 |
 |---|---|---|
@@ -530,7 +532,10 @@ show = "remaining"
 - 手工：真实账号在 macOS 上跑一遍（睡眠唤醒、断网、key 失效、cookie 过期、脚本改坏）。
 
 **分发**
-- Developer ID 签名 + 公证，`.app` 装 `.dmg`；最低 macOS 13。
+- `make release` 构建并测试当前架构的优化版，生成 `target/release/TokenTray.app`，启用 Hardened Runtime，最低 macOS 13。开发版仍在 `target/TokenTray.app`。
+- `make dmg` 用临时签名生成 `target/release/TokenTray-<版本>-<架构>-local.dmg` 和校验文件。打包时只读挂载镜像、验证应用签名并运行包内自检，随后卸载。此包仅供本机验收。
+- 对外发布前先更新 `macos/Info.plist` 的版本和构建号。将 `DEVELOPER_ID_APPLICATION` 设为 Developer ID Application 证书全名，`NOTARY_PROFILE` 设为本机已配置的 notarytool 钥匙串配置名。`make notarize` 会对应用副本和镜像签名，上传镜像至 Apple 公证，等待结果、装订并核验凭证，执行 Gatekeeper 和挂载检查。通过后才输出不带 `-local` 的镜像。不会自动发布给用户。
+- 在镜像目录执行 `shasum -a 256 -c <镜像文件名>.sha256`。升级时退出程序、保留上一版应用，再替换应用。回退时退出新版并恢复上一版。不要删除账号目录、偏好或钥匙串。旧版的缓存保留期较短，再次升级只能从仍存在的原始日志回填。
 - **不开 App Sandbox**：沙箱会挡住本地文件源（`~/.codex`、`~/.claude`）与 WKWebView 登录的数据存储。代价是不进 Mac App Store。
 - 读钥匙串 + 联网 + 持会话 cookie 的应用在 Gatekeeper 下会被重点盘问，签名与公证是发布前置。
 
