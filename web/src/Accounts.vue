@@ -71,7 +71,7 @@ function remove(op: string, id: string, message: string) {
   <div v-if="s.profiles.length" class="panel list">
     <div v-for="p in s.profiles" :key="p.id" class="row wrap">
       <form v-if="editing === p.id" class="row" @submit.prevent="rename(p.id)">
-        <input v-model="draft" @keydown.esc="editing = ''" aria-label="新备注" required /><button>保存</button
+        <input v-model="draft" @keydown.esc.stop="editing = ''" aria-label="新备注" required /><button>保存</button
         ><button type="button" @click="editing = ''">取消</button>
       </form>
       <template v-else>

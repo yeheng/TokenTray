@@ -1,5 +1,7 @@
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod tray_panel;
 mod codex;
 mod model;
 mod policy;

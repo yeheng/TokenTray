@@ -14,6 +14,8 @@ void tm_engine_free(Engine *engine);
 #include <stdbool.h>
 bool tm_valid_prices(const char *prices);
 void tm_run(Engine *engine, void (*start)(void), char *(*native)(const char *request));
-bool tm_show(void);
+typedef struct { double center, top, left, right, bottom; } TrayAnchor;
+bool tm_show(TrayAnchor anchor, bool toggle, void (*configure)(void *), void (*blur)(void));
+void tm_hide(bool blur);
 void tm_changed(void);
 void tm_quit(void);

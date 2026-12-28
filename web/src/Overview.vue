@@ -5,6 +5,11 @@ import Icon from './Icon.vue'
 const props = defineProps<{ s: State }>()
 const detail = defineModel<string>('detail', { required: true })
 defineEmits(['accounts', 'usage'])
+function closeMenu(event: KeyboardEvent) {
+  if (!menu.value) return
+  event.preventDefault()
+  menu.value = ''
+}
 function drag(event: DragEvent, id: string) {
   dragging.value = id
   event.dataTransfer?.setData('text/plain', id)
@@ -128,7 +133,7 @@ watch(
       <button @click="$emit('usage')">查看本机用量</button>
     </div>
   </div>
-  <div v-else class="stack" @keydown.esc="menu = ''">
+  <div v-else class="stack" @keydown.esc="closeMenu">
     <article
       class="panel card"
       v-for="(item, i) in items"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { state, report, error, act, update, loadUsage, time, tool, preferredModel } from './bridge'
 import Icon from './Icon.vue'
@@ -15,6 +16,7 @@ const pages = {
   accounts: '账号管理',
   settings: '设置',
 }
+const compact = { overview: '概览', usage: '用量', prices: '价格', accounts: '账号', settings: '设置' }
 const page = ref<keyof typeof pages>('overview')
 const detail = ref('')
 const active = ref(true)
@@ -54,6 +56,13 @@ watch(
     if (revision !== undefined) loadUsage()
   },
 )
+function layout() {
+  if (!state.value) return
+  const height =
+    document.querySelector('header')!.offsetHeight + document.querySelector<HTMLElement>('.content')!.offsetHeight
+  invoke('panel_layout', { page: page.value, height }).catch((e) => (error.value = String(e)))
+}
+watch(page, layout, { flush: 'post' })
 watch(page, () => {
   error.value = ''
   document.querySelector('main')?.scrollTo(0, 0)
@@ -64,6 +73,10 @@ onMounted(async () => {
     if (showing.value) update()
   })
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('dialog[open]')) {
+      invoke('dismiss').catch((e) => (error.value = String(e)))
+      return
+    }
     if (
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLSelectElement ||
@@ -90,6 +103,9 @@ onMounted(async () => {
     error.value = String(e)
   }
   await update()
+  // Hidden WebKit views can defer ResizeObserver until the panel is visible.
+  layout()
+  new ResizeObserver(layout).observe(document.querySelector<HTMLElement>('.content')!)
 })
 </script>
 <template>
@@ -99,15 +115,16 @@ onMounted(async () => {
       <button
         v-for="(title, key) in pages"
         :key="key"
+        :aria-label="title"
         :aria-current="key === page ? 'page' : undefined"
         @click="page = key"
       >
-        <Icon :name="key" />{{ title }}
+        <Icon :name="key" /><span class="full">{{ title }}</span><span class="short">{{ compact[key] }}</span>
       </button>
     </nav>
   </header>
   <main>
-    <section class="content">
+    <section class="content" :class="page">
       <div class="row heading">
         <h1>{{ pages[page] }}</h1>
         <template v-if="page === 'overview' || page === 'usage'">
@@ -179,7 +196,7 @@ onMounted(async () => {
             ><button v-else @click="page = 'overview'">查看额度</button>
           </div>
           <div class="row">
-            <span><b>TokenTray</b><small>关闭窗口后，菜单栏与后台刷新继续运行。</small></span
+            <span><b>TokenTray</b><small>收起面板后，菜单栏与后台刷新继续运行。</small></span
             ><button @click="act('quit')">退出 TokenTray</button>
           </div>
         </div>

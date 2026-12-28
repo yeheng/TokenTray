@@ -434,6 +434,7 @@ final class Tray: NSObject, ObservableObject {
     @Published var problem: String?
     var engine: OpaquePointer?
     private var item: NSStatusItem!
+    private weak var panel: NSWindow?
     private var expiry: Timer?
     private var refreshTimer: Timer?
     private var nextLocal = Date.distantPast
@@ -485,23 +486,59 @@ final class Tray: NSObject, ObservableObject {
     }
 
     @objc private func toggle() {
+        guard panel?.attachedSheet == nil else { return }
         if NSApp.currentEvent?.type == .rightMouseUp, let button = item.button {
+            tm_hide(false)
             let menu = NSMenu()
             menu.addItem(withTitle: "打开 TokenTray", action: #selector(show), keyEquivalent: "").target = self
             menu.addItem(withTitle: "退出", action: #selector(quit), keyEquivalent: "q").target = self
             menu.popUp(positioning: nil, at: .zero, in: button)
-        } else { show() }
+        } else { presentPanel(toggle: true) }
     }
 
     @objc private func quit() { tm_quit() }
 
-    @objc private func show() {
-        verifyAlertPermission()
-        reload()
-        NSApp.activate(ignoringOtherApps: true)
-        if !tm_show() {
+    @objc private func show() { presentPanel(toggle: false) }
+
+    private func configurePanel(_ window: NSWindow) {
+        panel = window
+        window.collectionBehavior.insert([.fullScreenAuxiliary, .transient])
+        window.isExcludedFromWindowsMenu = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.contentView?.wantsLayer = true
+        window.contentView?.layer?.cornerRadius = 12
+        window.contentView?.layer?.masksToBounds = true
+    }
+
+    private func presentPanel(toggle: Bool) {
+        guard let button = item.button, let bar = button.window, let screen = bar.screen else { return }
+        if !toggle || panel?.isVisible != true {
+            verifyAlertPermission()
+            reload()
+        }
+        let icon = bar.convertToScreen(button.convert(button.bounds, to: nil))
+        let work = screen.visibleFrame.insetBy(dx: 8, dy: 0)
+        // Tauri uses a top-left origin across all displays.
+        let origin = Double(CGDisplayPixelsHigh(CGMainDisplayID()))
+        let anchor = TrayAnchor(center: icon.midX, top: origin - min(icon.minY, work.maxY) + 5,
+                                left: work.minX, right: work.maxX, bottom: origin - work.minY - 8)
+        let ok = tm_show(anchor, toggle, { handle in
+            guard let handle else { return }
+            MainActor.assumeIsolated {
+                Tray.running?.configurePanel(Unmanaged<NSWindow>.fromOpaque(handle).takeUnretainedValue())
+            }
+        }, {
+            // A credential sheet takes key status from its parent.
+            DispatchQueue.main.async {
+                guard let panel = Tray.running?.panel, panel.isVisible, !panel.isKeyWindow,
+                      panel.attachedSheet == nil else { return }
+                tm_hide(true)
+            }
+        })
+        if !ok {
             let alert = NSAlert()
-            alert.messageText = "无法打开 TokenTray 窗口"
+            alert.messageText = "无法打开 TokenTray 面板"
             alert.runModal()
         }
     }

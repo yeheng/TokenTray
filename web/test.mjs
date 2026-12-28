@@ -91,7 +91,7 @@ const state = {
 const browser = await webkit.launch()
 try {
   const page = await browser.newPage({
-    viewport: { width: 1120, height: 750 },
+    viewport: { width: 340, height: 420 },
     colorScheme: 'dark',
     locale: 'zh-CN',
   })
@@ -108,7 +108,9 @@ try {
       window.reports = 0
       window.__TAURI_INTERNALS__ = {
         transformCallback: (fn) => fn,
-        invoke: async (cmd, { input, event, handler }) => {
+        invoke: async (cmd, { input, event, handler, page, height }) => {
+          if (cmd === 'panel_layout') { window.layout = { page, height }; return }
+          if (cmd === 'dismiss') { window.dismissed = true; return }
           if (cmd === 'plugin:event|listen') return (window.events[event] = handler)
           if (cmd === 'usage_report') {
             window.reports++
@@ -147,6 +149,9 @@ try {
     assert.deepEqual(overflow, [], name)
   }
   await page.getByText('剩余 22%').waitFor()
+  await shot('tray')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => window.dismissed)
   await click(catalog[0].label)
   await click('菜单栏关注')
   await page.getByText('取消关注').waitFor()
@@ -154,6 +159,8 @@ try {
   await shot('overview')
   await click('用量分析')
   await page.waitForFunction(() => document.querySelectorAll('canvas').length === 2)
+  await page.waitForFunction(() => window.layout.page === 'usage')
+  await page.setViewportSize({ width: 1060, height: 640 })
   await shot('usage')
   await page.locator('.chart').first().press('ArrowLeft')
   await page.selectOption('.filters label:nth-child(2) select', models[1].name)
@@ -176,14 +183,17 @@ try {
   const edit = await page.evaluate(() => window.command)
   assert.deepEqual([edit.id, ...edit.standard.slice(0, 3)], [models[1].name, '0.3456', '0', ''])
   await page.getByRole('checkbox').check()
-  await page.setViewportSize({ width: 1120, height: 750 })
+  await page.setViewportSize({ width: 860, height: 620 })
   await shot('prices')
   await click('账号管理')
+  await page.waitForFunction(() => window.layout.page === 'accounts')
+  await page.setViewportSize({ width: 340, height: 420 })
   await shot('accounts')
   await click('移除')
   await click('取消')
   assert.equal(await page.locator('dialog[open]').count(), 0)
   await click('设置')
+  await shot('settings')
   await page.locator('select').first().selectOption('0')
   assert.equal((await page.evaluate(() => window.command)).value, 0)
   await click('用量分析')

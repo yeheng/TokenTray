@@ -29,7 +29,7 @@ run: app
 	open $(APP)
 
 test: app
-	cargo test --locked $(if $(filter release,$(PROFILE)),--release)
+	cargo test --features desktop --locked $(if $(filter release,$(PROFILE)),--release)
 	$(BIN) --check fixtures/snapshot.json fixtures/token-usage.json
 
 release:
