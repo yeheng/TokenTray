@@ -1,5 +1,6 @@
 use super::*;
 use chrono::DateTime;
+use pricing::BUILTINS;
 use std::{fs, io::Write, path::PathBuf};
 
 fn read(home: Option<&Path>, now: i64, only: Option<&str>) -> Histories {
@@ -65,7 +66,7 @@ fn rolling_windows_deduplicate_and_exclude_historical_usage() {
     let mut results = read(Some(&home), NOW, None);
     let codex = results.remove(CODEX_ID).unwrap();
     let h = codex.unwrap();
-    let hour = h.window(NOW, 1).unwrap();
+    let hour = h.window(NOW, 1, &BUILTINS).unwrap();
     assert_eq!(hour["total"], 60);
     assert_eq!(hour["uncached"], 40);
     assert_eq!(hour["cached"], 5);
@@ -74,8 +75,11 @@ fn rolling_windows_deduplicate_and_exclude_historical_usage() {
         hour["buckets"],
         json!([40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20])
     );
-    assert_eq!(h.window(NOW, 3).unwrap()["total"], 220);
-    assert_eq!(h.window(NOW + HOUR, 1).unwrap()["observed_at"], Value::Null);
+    assert_eq!(h.window(NOW, 3, &BUILTINS).unwrap()["total"], 220);
+    assert_eq!(
+        h.window(NOW + HOUR, 1, &BUILTINS).unwrap()["observed_at"],
+        Value::Null
+    );
 }
 
 #[test]
@@ -122,7 +126,7 @@ fn scan_is_independent_of_quota_tail_and_rejects_invalid_counts() {
     let mut results = read(Some(&home), NOW, None);
     let codex = results.remove(CODEX_ID).unwrap();
     let history = codex.unwrap();
-    assert_eq!(history.window(NOW, 1).unwrap()["total"], 10);
+    assert_eq!(history.window(NOW, 1, &BUILTINS).unwrap()["total"], 10);
     let bad = event(0, [4, 4, 2], [4, 4, 2])
         .replace("\"cached_input_tokens\":4", "\"cached_input_tokens\":9");
     fs::write(path, bad).unwrap();
@@ -141,7 +145,7 @@ fn cursor_survives_restart_partial_append_and_replacement() {
         read(Some(&home), NOW, None)[CODEX_ID]
             .as_ref()
             .unwrap()
-            .window(NOW, 1)
+            .window(NOW, 1, &BUILTINS)
             .unwrap()["total"]
             .as_u64()
             .unwrap()
@@ -190,7 +194,10 @@ fn codex_uses_last_ignores_fork_history_and_archive_duplicates() {
     log_file(&home, ".codex/archived_sessions/rollout-copy.jsonl", &log);
     let mut results = read(Some(&home), NOW, None);
     let codex = results.remove(CODEX_ID).unwrap();
-    assert_eq!(codex.unwrap().window(NOW, 1).unwrap()["total"], 4);
+    assert_eq!(
+        codex.unwrap().window(NOW, 1, &BUILTINS).unwrap()["total"],
+        4
+    );
 }
 
 fn assistant(output: u64, done: bool) -> String {
@@ -208,14 +215,49 @@ fn claude_replaces_partial_message_without_persisting_text_or_paths() {
     let path = log_file(&home, CLAUDE, &assistant(1, false));
     let mut results = read(Some(&home), NOW, None);
     let claude = results.remove("claude-code").unwrap();
-    assert_eq!(claude.unwrap().window(NOW, 1).unwrap()["total"], 46);
+    assert_eq!(
+        claude.unwrap().window(NOW, 1, &BUILTINS).unwrap()["total"],
+        46
+    );
     append(&path, &(assistant(9, true) + &assistant(1, false)));
     let mut results = read(Some(&home), NOW, None);
     let claude = results.remove("claude-code").unwrap();
-    let w = claude.unwrap().window(NOW, 1).unwrap();
+    let w = claude.unwrap().window(NOW, 1, &BUILTINS).unwrap();
     assert_eq!(w["total"], 54);
     assert_eq!(w["cache_write"], 5);
     assert_eq!(w["cached"], 30);
+    let bytes = fs::read(home.join("Library/Caches/TokenTray/usage-v1.sqlite3")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
+}
+
+#[test]
+fn claude_trend_counts_sessions_and_includes_subagents_only_once() {
+    let (_dir, home) = temp_home();
+    let mut row: Value = serde_json::from_str(&assistant(5, true)).unwrap();
+    row["sessionId"] = json!("private-session");
+    row["message"]["model"] = json!("claude-sonnet-4-6");
+    let mut log = row.to_string() + "\n";
+    row["message"]["id"] = json!("second");
+    row["agentId"] = json!("private-agent");
+    row["timestamp"] = json!(NOW - 10 * MINUTE);
+    log += &(row.to_string() + "\n");
+    log_file(&home, CLAUDE, &log);
+    let h = read(Some(&home), NOW, Some("claude-code"));
+    let w = h["claude-code"]
+        .as_ref()
+        .unwrap()
+        .window(NOW, 1, &BUILTINS)
+        .unwrap();
+    let trend = &w["trend"];
+    assert_eq!(w["total"], 100);
+    assert_eq!(trend["records"], 2);
+    assert_eq!(trend["sessions"], 1);
+    assert_eq!(trend["subagent"], 50);
+    assert_eq!(trend["write_usd"], "0.0000375000");
+    assert_eq!(trend["parts"][9], json!([10, 30, 5, 5]));
+    assert_eq!(trend["costs"][11], "0.0001327500");
+    assert_eq!(trend, &w["models"][0]["trend"]);
+    assert!(!w.to_string().contains("private-"));
     let bytes = fs::read(home.join("Library/Caches/TokenTray/usage-v1.sqlite3")).unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
 }
@@ -251,7 +293,7 @@ fn grok_keeps_equal_turns_and_does_not_add_model_totals_twice() {
     let claude = results.remove("claude-code").unwrap();
     let grok = results.remove("grok-build").unwrap();
     assert!(matches!(claude, Err(Health::SchemaChanged)));
-    let w = grok.unwrap().window(NOW, 1).unwrap();
+    let w = grok.unwrap().window(NOW, 1, &BUILTINS).unwrap();
     assert_eq!(w["total"], 60);
     assert_eq!(w["cached"], 10);
     assert_eq!(w["output"], 10);
@@ -266,7 +308,10 @@ fn old_schema_noise_cannot_block_a_recent_record() {
     log_file(&home, CODEX, &log);
     let mut results = read(Some(&home), NOW, None);
     let codex = results.remove(CODEX_ID).unwrap();
-    assert_eq!(codex.unwrap().window(NOW, 1).unwrap()["total"], 6);
+    assert_eq!(
+        codex.unwrap().window(NOW, 1, &BUILTINS).unwrap()["total"],
+        6
+    );
 }
 
 #[test]
@@ -279,8 +324,8 @@ fn codex_archive_and_interleaved_replays_keep_the_original_time() {
     let mut results = read(Some(&home), NOW, None);
     let codex = results.remove(CODEX_ID).unwrap();
     let h = codex.unwrap();
-    assert_eq!(h.window(NOW, 1).unwrap()["total"], 3);
-    assert_eq!(h.window(NOW, 3).unwrap()["total"], 12);
+    assert_eq!(h.window(NOW, 1, &BUILTINS).unwrap()["total"], 3);
+    assert_eq!(h.window(NOW, 3, &BUILTINS).unwrap()["total"], 12);
 }
 
 #[test]
@@ -327,24 +372,28 @@ fn models_survive_restarts_and_unknown_prices_make_a_partial_total() {
     let w = read(Some(&home), NOW, None)[CODEX_ID]
         .as_ref()
         .unwrap()
-        .window(NOW, 1)
+        .window(NOW, 1, &BUILTINS)
         .unwrap();
     assert_eq!(w["models"][0]["name"], "unknown");
     assert_eq!(w["models"][0]["basis"], "unpriced");
     assert_eq!(w["models"][1]["basis"], "rates");
     assert_eq!(w["models"][1]["tokens"], 6);
     assert_eq!(w["estimated_usd"], "0.0001288000");
+    assert_eq!(w["trend"]["costs"][11], "0.0001288000");
+    assert_eq!(w["trend"]["parts"][11], json!([4, 5, 6, 0]));
+    assert!(w["models"][0]["trend"]["costs"].is_null());
+    assert_eq!(w["models"][1]["trend"]["parts"][11], json!([1, 2, 3, 0]));
     assert_eq!(w["partial"], true);
     assert_eq!(
-        pricing::estimate("gpt-5.4", [272000, 1, 0, 0], 0),
-        Some(13_600_005_000)
+        pricing::estimate(&BUILTINS, "gpt-5.4", [272000, 1, 0, 0], 0),
+        Some((13_600_005_000, 0))
     );
     assert_eq!(
-        pricing::estimate("claude-sonnet-5-5", [0, 0, 0, 3], 2),
-        Some(105000)
+        pricing::estimate(&BUILTINS, "claude-sonnet-5-5", [0, 0, 0, 3], 2),
+        Some((105000, 105000))
     );
     assert_eq!(
-        pricing::estimate("claude-sonnet-5-5", [0, 0, 0, 3], 4),
+        pricing::estimate(&BUILTINS, "claude-sonnet-5-5", [0, 0, 0, 3], 4),
         None
     );
 }
@@ -369,17 +418,17 @@ fn nested_codex_settings_and_grok_ticks_are_priced_once() {
     let codex = results.remove(CODEX_ID).unwrap();
     let grok = results.remove("grok-build").unwrap();
     assert_eq!(
-        codex.unwrap().window(NOW, 1).unwrap()["estimated_usd"],
+        codex.unwrap().window(NOW, 1, &BUILTINS).unwrap()["estimated_usd"],
         "0.0000177500"
     );
-    let w = grok.unwrap().window(NOW, 1).unwrap();
+    let w = grok.unwrap().window(NOW, 1, &BUILTINS).unwrap();
     assert_eq!(w["estimated_usd"], "0.4000000000");
     assert_eq!(w["models"][0]["basis"], "log");
     assert_eq!(w["models"][0]["tokens"], 5);
     fs::write(log, format!("{}\n", turn(true))).unwrap();
     let mut results = read(Some(&home), NOW, None);
     let grok = results.remove("grok-build").unwrap();
-    let partial = grok.unwrap().window(NOW, 1).unwrap();
+    let partial = grok.unwrap().window(NOW, 1, &BUILTINS).unwrap();
     assert_eq!(partial["estimated_usd"], Value::Null);
     assert_eq!(partial["partial"], true);
 }
@@ -403,21 +452,22 @@ fn calendar_windows_include_local_midnight_and_retain_the_first_of_a_long_month(
     log_file(&home, CODEX, &rows);
     let results = read(Some(&home), NOW, Some(CODEX_ID));
     let h = results[CODEX_ID].as_ref().unwrap();
-    let month = h.calendar_window(NOW, "month", &days).unwrap();
+    let month = h.calendar_window(NOW, "month", &days, &BUILTINS).unwrap();
     assert_eq!(month["total"], 4);
     assert_eq!(month["buckets"][0], 1);
     assert_eq!(month["buckets"][29], 1);
     assert_eq!(month["buckets"][30], 2);
-    let today = h.calendar_window(NOW, "today", &hours).unwrap();
+    let today = h.calendar_window(NOW, "today", &hours, &BUILTINS).unwrap();
     assert_eq!(today["total"], 2);
     assert_eq!(today["buckets"][0], 1);
     assert_eq!(today["buckets"][23], 1);
-    assert_eq!(h.window(NOW, 720).unwrap()["total"], 3);
+    assert_eq!(h.window(NOW, 720, &BUILTINS).unwrap()["total"], 3);
     let [hours, days] = calendar_starts(NOW + HOUR, &zone).unwrap();
     assert_eq!(hours, [NOW + HOUR]);
     assert_eq!(days, hours);
     assert_eq!(
-        h.calendar_window(NOW + HOUR, "today", &hours).unwrap()["total"],
+        h.calendar_window(NOW + HOUR, "today", &hours, &BUILTINS)
+            .unwrap()["total"],
         0
     );
 }
@@ -429,13 +479,15 @@ fn logged_and_estimated_requests_for_the_same_model_are_counted_once() {
         parts: [1, 0, 0, 0],
         hour_writes: 0,
         ticks,
+        session: None,
+        subagent: None,
     });
     let h = History {
         samples: vec![(NOW, models.into())].into(),
         revision: None,
         fetched_at: NOW,
     };
-    let w = h.calendar_window(NOW, "today", &[NOW]).unwrap();
+    let w = h.calendar_window(NOW, "today", &[NOW], &BUILTINS).unwrap();
     assert_eq!(w["models"][0]["basis"], "mixed");
     assert_eq!(w["total"], 3);
     assert_eq!(w["estimated_usd"], "0.0000025010");
@@ -457,8 +509,8 @@ fn longer_windows_backfill_and_expire_on_exact_boundaries() {
     db.execute_batch("PRAGMA user_version=3;").unwrap();
     drop(db);
     let after = read(Some(&home), NOW, None);
-    let snapshot = legacy(&view(&after, NOW));
-    assert_eq!(snapshot, legacy(&view(&history, NOW)));
+    let snapshot = legacy(&view(&after, NOW, &BUILTINS));
+    assert_eq!(snapshot, legacy(&view(&history, NOW, &BUILTINS)));
     let windows = snapshot["windows"]
         .as_array()
         .unwrap()
@@ -506,7 +558,11 @@ fn pi_disjoint_counters_deduplication_and_single_source_refresh() {
     log_file(&home, CLAUDE, &assistant(3, true));
     let mut results = read(Some(&home), NOW, Some("pi"));
     assert_eq!(results.len(), 1);
-    let w = results["pi"].as_ref().unwrap().window(NOW, 1).unwrap();
+    let w = results["pi"]
+        .as_ref()
+        .unwrap()
+        .window(NOW, 1, &BUILTINS)
+        .unwrap();
     assert_eq!(w["total"], 15);
     assert_eq!(w["models"][0]["name"], "MiniMax-M4");
     assert_eq!(w["estimated_usd"], "0.0001500000");
@@ -516,7 +572,11 @@ fn pi_disjoint_counters_deduplication_and_single_source_refresh() {
     append(&path, &format!("{row}\n"));
     results.extend(read(Some(&home), NOW, Some("pi")));
     results.extend(read(Some(&home), NOW, Some("claude-code")));
-    let w = results["pi"].as_ref().unwrap().window(NOW, 1).unwrap();
+    let w = results["pi"]
+        .as_ref()
+        .unwrap()
+        .window(NOW, 1, &BUILTINS)
+        .unwrap();
     assert_eq!(w["total"], 30);
     assert_eq!(w["estimated_usd"], Value::Null);
     assert_eq!(w["partial"], true);
@@ -556,7 +616,11 @@ fn mcode_reads_nested_usage_deduplicates_and_skips_stale_records() {
     );
     let mut results = read(Some(&home), NOW, Some("mcode"));
     assert_eq!(results.len(), 1);
-    let w = results["mcode"].as_ref().unwrap().window(NOW, 1).unwrap();
+    let w = results["mcode"]
+        .as_ref()
+        .unwrap()
+        .window(NOW, 1, &BUILTINS)
+        .unwrap();
     assert_eq!(w["total"], 15);
     assert_eq!(w["uncached"], 6);
     assert_eq!(w["cached"], 3);
@@ -567,7 +631,11 @@ fn mcode_reads_nested_usage_deduplicates_and_skips_stale_records() {
     assert_eq!(w["partial"], true);
     append(&path, &format!("{}\n", mcode_row(9, 20, "stop")));
     results = read(Some(&home), NOW, Some("mcode"));
-    let w = results["mcode"].as_ref().unwrap().window(NOW, 1).unwrap();
+    let w = results["mcode"]
+        .as_ref()
+        .unwrap()
+        .window(NOW, 1, &BUILTINS)
+        .unwrap();
     assert_eq!(w["total"], 20);
     assert_eq!(w["output"], 9);
     append(&path, &format!("{}\n", mcode_row(10, 22, "stop")));
@@ -607,8 +675,8 @@ fn zcode_reconciles_cache_categories_without_copying_the_database() {
     let before = fs::read(&path).unwrap();
     let results = read(Some(&home), NOW, Some("zcode"));
     let h = results["zcode"].as_ref().unwrap();
-    assert_eq!(h.window(NOW, 1).unwrap()["total"], 16);
-    let w = h.window(NOW, 720).unwrap();
+    assert_eq!(h.window(NOW, 1, &BUILTINS).unwrap()["total"], 16);
+    let w = h.window(NOW, 720, &BUILTINS).unwrap();
     assert_eq!(w["total"], 32);
     assert_eq!(w["uncached"], 14);
     assert_eq!(w["cached"], 6);
@@ -636,7 +704,7 @@ fn catalog_drives_flat_windows_and_keeps_v4_compatible() {
     let (_dir, home) = temp_home();
     let results = read(Some(&home), NOW, None);
     assert_eq!(results.len(), AGENTS.len());
-    let agents = view(&results, NOW);
+    let agents = view(&results, NOW, &BUILTINS);
     for (entry, agent) in agents.iter().zip(AGENTS.iter()) {
         assert_eq!(entry["calendar_windows"][0]["period"], "today");
         assert_eq!(entry["calendar_windows"][1]["period"], "month");
@@ -657,6 +725,7 @@ fn catalog_drives_flat_windows_and_keeps_v4_compatible() {
     assert!(agent_id("../../unknown").is_none());
     let old = legacy(&agents);
     assert!(old.get("calendar_windows").is_none());
+    assert!(!old.to_string().contains("\"trend\""));
     assert_eq!(old["windows"].as_array().unwrap().len(), 2);
     assert_eq!(old["other_sources"].as_array().unwrap().len(), 2);
 }
@@ -678,16 +747,25 @@ fn unchanged_cursors_reuse_samples_but_time_and_file_changes_invalidate_them() {
     let idle = sync(NOW + 1, Some(&first));
     assert!(Arc::ptr_eq(&first.samples, &idle.samples));
     assert_eq!(idle.fetched_at, NOW + 1);
-    assert_eq!(idle.window(NOW + 1, 1).unwrap()["total"], 0);
+    assert_eq!(idle.window(NOW + 1, 1, &BUILTINS).unwrap()["total"], 0);
     let later = sync(NOW + MINUTE, Some(&idle));
     assert_eq!(later.samples.len(), 1);
-    assert_eq!(later.window(NOW + MINUTE, 1).unwrap()["total"], 2);
+    assert_eq!(
+        later.window(NOW + MINUTE, 1, &BUILTINS).unwrap()["total"],
+        2
+    );
     append(&path, &event(0, [6, 0, 0], [3, 0, 0]));
     let added = sync(NOW + MINUTE, Some(&later));
-    assert_eq!(added.window(NOW + MINUTE, 1).unwrap()["total"], 5);
+    assert_eq!(
+        added.window(NOW + MINUTE, 1, &BUILTINS).unwrap()["total"],
+        5
+    );
     fs::write(&path, event(0, [7, 0, 0], [7, 0, 0])).unwrap();
     let replaced = sync(NOW + MINUTE, Some(&added));
-    assert_eq!(replaced.window(NOW + MINUTE, 1).unwrap()["total"], 7);
+    assert_eq!(
+        replaced.window(NOW + MINUTE, 1, &BUILTINS).unwrap()["total"],
+        7
+    );
     fs::remove_file(path).unwrap();
     assert!(sync(NOW + MINUTE, Some(&replaced)).samples.is_empty());
 }
@@ -709,10 +787,66 @@ fn parser_upgrade_rescans_unchanged_files() {
             .is_empty()
     );
     let rebuilt = store::sync(&mut db, &home, &next, NOW, Some(&first)).unwrap();
-    assert_eq!(rebuilt.window(NOW, 1), first.window(NOW, 1));
+    assert_eq!(
+        rebuilt.window(NOW, 1, &BUILTINS),
+        first.window(NOW, 1, &BUILTINS)
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM files", [], |row| row.get::<_, i64>(0))
             .unwrap(),
         1
+    );
+}
+
+#[test]
+fn custom_prices_apply_per_request_without_overwriting_logged_costs() {
+    let prices = pricing::configured(
+        br#"{
+        "gpt-5.4":{"standard":[10000,0,20000,null,null],"long":[30000,0,40000,null,null]},
+        "glm-local":{"standard":[10000,0,20000,30000,40000]}
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        pricing::estimate(&prices, "gpt-5.4", [1, 271999, 1, 0], 0),
+        Some((30000, 0))
+    );
+    assert_eq!(
+        pricing::estimate(&prices, "gpt-5.4", [1, 272000, 1, 0], 0),
+        Some((70000, 0))
+    );
+    assert_eq!(pricing::estimate(&prices, "gpt-5.4", [1, 0, 0, 1], 0), None);
+    assert_eq!(
+        pricing::estimate(&prices, "glm-local", [1, 2, 3, 2], 1),
+        Some((140000, 70000))
+    );
+    for invalid in [
+        r#"{"unknown":{"standard":[1,2,3,4,5]}}"#,
+        r#"{"glm-a":{"standard":[1,-1,0,0,0]}}"#,
+        r#"{"glm-a":{"standard":[null,null,null,null,null]}}"#,
+    ] {
+        assert!(pricing::configured(invalid.as_bytes()).is_none());
+    }
+    let models = [Some(10), None].map(|ticks| Model {
+        name: "glm-local".into(),
+        parts: [1, 0, 0, 0],
+        hour_writes: 0,
+        ticks,
+        session: None,
+        subagent: None,
+    });
+    let h = History {
+        samples: vec![(NOW, models.into())].into(),
+        revision: None,
+        fetched_at: NOW,
+    };
+    assert!(h.window(NOW, 1, &BUILTINS).unwrap()["estimated_usd"].is_null());
+    let w = h.window(NOW, 1, &prices).unwrap();
+    assert_eq!(w["estimated_usd"], "0.0000010010");
+    assert_eq!(w["models"][0]["basis"], "mixed");
+    assert_eq!(w["trend"]["costs"][11], w["estimated_usd"]);
+    assert_eq!(
+        h.calendar_window(NOW, "today", &[NOW], &prices).unwrap()["estimated_usd"],
+        w["estimated_usd"]
     );
 }

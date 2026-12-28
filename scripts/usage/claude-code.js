@@ -2,14 +2,14 @@
 export const meta = {
   id: "claude-code",
   label: "Claude Code",
-  version: 1,
+  version: 2,
   reader: {
     type: "jsonl",
     roots: [".claude/projects"],
     files: { suffix: ".jsonl" },
     tags: { all: ["\"assistant\"", "\"usage\""] },
     pick: [
-      "/type", "/timestamp",
+      "/type", "/timestamp", "/sessionId", "/isSidechain", "/agentId",
       "/message/id", "/message/model", "/message/stop_reason", "/message/usage"
     ],
     time: "/timestamp",
@@ -37,6 +37,8 @@ export function decode(rawState, row) {
       complete: typeof message.stop_reason === "string",
       models: [{
         name: modelName(message.model),
+        session: row.sessionId,
+        subagent: row.isSidechain === true || (typeof row.agentId === "string" && row.agentId.length > 0),
         parts: [
           count(usage.input_tokens),
           optional(usage.cache_read_input_tokens),

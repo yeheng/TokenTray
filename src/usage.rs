@@ -9,7 +9,8 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 
 mod agents;
 mod js;
-mod pricing;
+pub(crate) mod pricing;
+use pricing::Prices;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -98,6 +99,10 @@ struct Model {
     #[serde(default)]
     hour_writes: u64,
     ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent: Option<bool>,
 }
 
 fn model_name(raw: Option<&str>) -> String {
@@ -180,6 +185,12 @@ fn event_from_value(value: Value) -> Result<Event, Health> {
             parts,
             hour_writes,
             ticks,
+            session: model
+                .get("session")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| key(s.as_bytes())),
+            subagent: model.get("subagent").and_then(Value::as_bool),
         });
     }
     Ok(Event {
@@ -213,20 +224,75 @@ fn calendar_starts(now: i64, zone: &impl TimeZone) -> Option<[Vec<i64>; 2]> {
     Some([hours, days])
 }
 
+#[derive(Default)]
+struct Trend {
+    parts: Vec<Parts>,
+    costs: Vec<u128>,
+    writes: u128,
+    sessions: std::collections::HashSet<Key>,
+    records: u64,
+    subagent: Option<u64>,
+    first: Option<i64>,
+    last: Option<i64>,
+}
+
+impl Trend {
+    fn new(count: usize) -> Self {
+        Self {
+            parts: vec![[0; 4]; count],
+            costs: vec![0; count],
+            ..Self::default()
+        }
+    }
+
+    fn record(&mut self, stamp: i64, bucket: usize, model: &Model) {
+        self.first = Some(self.first.map_or(stamp, |t| t.min(stamp)));
+        self.last = self.last.max(Some(stamp));
+        if let Some(id) = model.session {
+            self.sessions.insert(id);
+        }
+        if let Some(child) = model.subagent {
+            let tokens = self.subagent.get_or_insert(0);
+            if child {
+                *tokens += model.parts.iter().sum::<u64>();
+            }
+        }
+        for (sum, delta) in self.parts[bucket].iter_mut().zip(model.parts) {
+            *sum += delta;
+        }
+    }
+
+    fn json(&self, priced: bool, rates_only: bool) -> Value {
+        json!({
+            "parts": self.parts,
+            "costs": priced.then(|| self.costs.iter().copied().map(pricing::usd).collect::<Vec<_>>()),
+            "write_usd": (priced && rates_only).then(|| pricing::usd(self.writes)),
+            "records": self.records, "sessions": (!self.sessions.is_empty()).then_some(self.sessions.len()),
+            "subagent": self.subagent, "first": self.first, "last": self.last
+        })
+    }
+}
+
 impl History {
-    fn window(&self, now: i64, hours: i64) -> Result<Value, Health> {
+    fn window(&self, now: i64, hours: i64, prices: &Prices) -> Result<Value, Health> {
         let start = now - hours * HOUR;
         let count = bucket_count(hours);
         let interval = hours * HOUR / count as i64;
-        let mut result = self.aggregate(now, count, |stamp| {
+        let mut result = self.aggregate(prices, now, count, |stamp| {
             (stamp > start).then(|| ((stamp - start - 1) / interval) as usize)
         })?;
         result["hours"] = json!(hours);
         Ok(result)
     }
 
-    fn calendar_window(&self, now: i64, period: &str, starts: &[i64]) -> Result<Value, Health> {
-        let mut result = self.aggregate(now, starts.len(), |stamp| {
+    fn calendar_window(
+        &self,
+        now: i64,
+        period: &str,
+        starts: &[i64],
+        prices: &Prices,
+    ) -> Result<Value, Health> {
+        let mut result = self.aggregate(prices, now, starts.len(), |stamp| {
             starts
                 .partition_point(|&start| start <= stamp)
                 .checked_sub(1)
@@ -238,6 +304,7 @@ impl History {
 
     fn aggregate(
         &self,
+        prices: &Prices,
         now: i64,
         count: usize,
         index: impl Fn(i64) -> Option<usize>,
@@ -245,65 +312,80 @@ impl History {
         let mut buckets = vec![0u64; count];
         let mut parts = [0u64; 4];
         let mut total = 0u64;
-        let mut first_observed_at: Option<i64> = None;
-        let mut observed_at = None;
+        let mut trend = Trend::new(count);
         let mut by_model = std::collections::BTreeMap::new();
         for &(stamp, ref models) in self.samples.iter() {
             if stamp > now {
                 continue;
             }
             let Some(bucket) = index(stamp) else { continue };
+            trend.records += 1;
             for model in models {
-                let delta = model.parts;
-                let (count, cost, logged, estimated) =
-                    by_model
-                        .entry(&model.name)
-                        .or_insert((0u64, Some(0u128), false, false));
-                for i in 0..4 {
-                    total = total.checked_add(delta[i]).ok_or(Health::SchemaChanged)?;
-                    *count += delta[i];
-                    parts[i] += delta[i];
-                    buckets[bucket] += delta[i];
+                let (tokens, cost, logged, estimated, series) = by_model
+                    .entry(&model.name)
+                    .or_insert_with(|| (0u64, Some(0u128), false, false, Trend::new(count)));
+                for (sum, delta) in parts.iter_mut().zip(model.parts) {
+                    total = total.checked_add(delta).ok_or(Health::SchemaChanged)?;
+                    *tokens += delta;
+                    *sum += delta;
+                    buckets[bucket] += delta;
                 }
+                trend.record(stamp, bucket, model);
+                series.record(stamp, bucket, model);
+                series.records += 1;
                 let price = if let Some(ticks) = model.ticks {
                     *logged = true;
                     Some(u128::from(ticks))
                 } else {
                     *estimated = true;
-                    pricing::estimate(&model.name, delta, model.hour_writes)
+                    pricing::estimate(prices, &model.name, model.parts, model.hour_writes).map(
+                        |(ticks, writes)| {
+                            series.writes += writes;
+                            ticks
+                        },
+                    )
                 };
+                if let Some(ticks) = price {
+                    series.costs[bucket] += ticks;
+                }
                 *cost = cost.and_then(|sum| sum.checked_add(price?));
             }
-            first_observed_at = Some(first_observed_at.map_or(stamp, |t| t.min(stamp)));
-            observed_at = observed_at.max(Some(stamp));
         }
         let mut rows: Vec<_> = by_model.into_iter().collect();
         rows.sort_by_key(|(_, (count, ..))| std::cmp::Reverse(*count));
         let mut subtotal = None;
         let mut partial = false;
+        let mut rates_only = true;
         let models: Vec<_> = rows
             .into_iter()
-            .map(|(name, (tokens, cost, logged, estimated))| {
+            .map(|(name, (tokens, cost, logged, estimated, series))| {
                 let basis = if let Some(ticks) = cost {
                     *subtotal.get_or_insert(0u128) += ticks;
+                    rates_only &= !logged;
+                    trend.writes += series.writes;
+                    for (sum, cost) in trend.costs.iter_mut().zip(&series.costs) {
+                        *sum += cost;
+                    }
                     if logged && estimated { "mixed" } else if logged { "log" } else { "rates" }
                 } else {
                     partial = true;
                     "unpriced"
                 };
-                json!({"name":name,"tokens":tokens,"estimated_usd":cost.map(pricing::usd),"basis":basis})
+                json!({"name":name,"tokens":tokens,"estimated_usd":cost.map(pricing::usd),"basis":basis,
+                       "trend":series.json(cost.is_some(), !logged)})
             })
             .collect();
         Ok(json!({
             "models": models, "estimated_usd": subtotal.map(pricing::usd),
             "partial": partial, "total": total, "buckets": buckets,
-            "first_observed_at": first_observed_at, "observed_at": observed_at,
+            "first_observed_at": trend.first, "observed_at": trend.last,
+            "trend": trend.json(subtotal.is_some(), rates_only),
             "uncached": parts[0], "cached": parts[1], "output": parts[2], "cache_write": parts[3]
         }))
     }
 }
 
-pub fn view(histories: &Histories, now: i64) -> Vec<Value> {
+pub fn view(histories: &Histories, now: i64, prices: &Prices) -> Vec<Value> {
     let calendar = calendar_starts(now, &Local);
     AGENTS
         .iter()
@@ -312,13 +394,13 @@ pub fn view(histories: &Histories, now: i64) -> Vec<Value> {
             let result = history.as_ref().map_err(|e| *e).and_then(|h| {
                 let windows = HOURS
                     .into_iter()
-                    .map(|hours| h.window(now, hours))
+                    .map(|hours| h.window(now, hours, prices))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut result = json!({"fetched_at":h.fetched_at,"windows":windows,"pricing_as_of":pricing::AS_OF});
                 if let Some([hours, days]) = &calendar {
                     result["calendar_windows"] = json!([
-                        h.calendar_window(now, "today", hours)?,
-                        h.calendar_window(now, "month", days)?
+                        h.calendar_window(now, "today", hours, prices)?,
+                        h.calendar_window(now, "month", days, prices)?
                     ]);
                 }
                 Ok(result)
@@ -340,6 +422,12 @@ pub fn legacy(sources: &[Value]) -> Value {
             object.remove("pricing_as_of");
         }
         if let Some(windows) = source["windows"].as_array_mut().filter(|w| w.len() > 2) {
+            for window in windows.iter_mut() {
+                window.as_object_mut()?.remove("trend");
+                for model in window.get_mut("models")?.as_array_mut()? {
+                    model.as_object_mut()?.remove("trend");
+                }
+            }
             let extended = windows.split_off(2);
             source["extended_windows"] = Value::Array(extended);
         }

@@ -1,3 +1,5 @@
+#[cfg(feature = "desktop")]
+mod desktop;
 mod codex;
 mod model;
 mod policy;
@@ -16,6 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::{Builder, Runtime};
+use usage::pricing;
 
 const BUILTINS: &[(&str, &str)] = &[
     ("credits", include_str!("../scripts/openrouter.js")),
@@ -425,17 +428,41 @@ pub unsafe extern "C" fn tm_subscribe(engine: &mut Engine, callback: extern "C" 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tm_overview_json(engine: &Engine) -> *mut c_char {
     let guard = engine.state.lock().unwrap();
-    encode(model::snapshot(&guard.accounts, now()))
+    let mut snapshot = model::snapshot(&guard.accounts, now());
+    snapshot["dashboard"]["usage_fetching"] = Value::Bool(guard.usage_fetching);
+    encode(snapshot)
 }
 
 /// # Safety
 /// Pass a live engine. Free the result once with tm_string_free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tm_snapshot_json(engine: &Engine) -> *mut c_char {
+    usage_snapshot(engine, &pricing::BUILTINS)
+}
+
+/// # Safety
+/// Pass a live engine and a NUL-terminated JSON price map. Invalid prices return null.
+/// Free the result with tm_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tm_priced_snapshot_json(
+    engine: &Engine,
+    prices: *const c_char,
+) -> *mut c_char {
+    if prices.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(prices) = pricing::configured(unsafe { CStr::from_ptr(prices) }.to_bytes()) else {
+        return std::ptr::null_mut();
+    };
+    usage_snapshot(engine, &prices)
+}
+
+fn usage_snapshot(engine: &Engine, prices: &pricing::Prices) -> *mut c_char {
     let guard = engine.state.lock().unwrap();
     let time = now();
     let mut snapshot = model::snapshot(&guard.accounts, time);
-    let sources = usage::view(&guard.usage, time);
+    let sources = usage::view(&guard.usage, time, prices);
+    snapshot["dashboard"]["builtin_prices"] = json!(&*pricing::BUILTINS);
     snapshot["dashboard"]["token_usage"] = usage::legacy(&sources);
     snapshot["dashboard"]["agent_usage"] = Value::Array(sources);
     snapshot["dashboard"]["usage_fetching"] = Value::Bool(guard.usage_fetching);

@@ -5,7 +5,7 @@ struct Snapshot: Decodable {
         let id: String
         let sources: [Source]
     }
-    struct Source: Decodable, Identifiable {
+    struct Source: Codable, Identifiable {
         let id, label, message, scope, health: String
         let host, secretLabel, loginUrl: String?
         let loginDomains: [String]?
@@ -33,10 +33,10 @@ struct Snapshot: Decodable {
         }
         var cadence: TimeInterval { Double(cadenceMs ?? 300_000) / 1000 }
     }
-    struct Balance: Decodable {
-        enum Confidence: String, Decodable { case reported, derived }
+    struct Balance: Codable {
+        enum Confidence: String, Codable { case reported, derived }
         let id: String
-        struct Measure: Decodable { let pct: Double? }
+        struct Measure: Codable { let pct: Double? }
         let measure: Measure?
         let resetsAt: Int64?
         let observedAt: Int64?
@@ -47,6 +47,7 @@ struct Snapshot: Decodable {
         let tokenUsage: TokenUsage?
         let agentUsage: [TokenUsage]?
         let usageFetching: Bool?
+        let builtinPrices: [String: ModelPrice]?
         var agents: [TokenUsage] { agentUsage ?? tokenUsage?.all ?? [] }
     }
     struct TokenUsage: Decodable {
@@ -74,22 +75,63 @@ struct Snapshot: Decodable {
     }
     struct Window: Decodable, Identifiable {
         enum Period: String, Decodable { case today, month }
+        struct Trend: Decodable {
+            // Same component order as the core: fresh input, cache read, output, cache write.
+            let parts: [[UInt64]]
+            let costs: [String]?
+            let writeUsd: String?
+            let records: UInt64
+            let sessions, subagent: UInt64?
+            let first, last: Int64?
+
+            func valid(count: Int, total: UInt64, price: String?) -> Bool {
+                guard parts.count == count, (subagent ?? 0) <= total, (sessions ?? 0) <= records,
+                      (records == 0) == (total == 0), (first == nil) == (last == nil),
+                      (first ?? 0) <= (last ?? 0) else { return false }
+                var rest = total
+                for row in parts {
+                    guard row.count == 4 else { return false }
+                    for n in row {
+                        guard n <= rest else { return false }
+                        rest -= n
+                    }
+                }
+                guard rest == 0 else { return false }
+                guard let costs else { return price == nil && writeUsd == nil }
+                guard costs.count == count, let price, let amount = Decimal(string: price) else { return false }
+                var sum: Decimal = 0
+                for cost in costs {
+                    guard let value = Decimal(string: cost), value >= 0 else { return false }
+                    sum += value
+                }
+                if let writeUsd {
+                    guard let writes = Decimal(string: writeUsd), writes >= 0, writes <= sum else { return false }
+                }
+                return sum == amount
+            }
+
+            var totals: [UInt64] {
+                (0..<4).map { index in parts.reduce(0) { $0 + $1[index] } }
+            }
+        }
         struct Model: Decodable {
+            let trend: Trend?
             enum Basis: String, Decodable { case log, rates, mixed, unpriced }
             let name: String
             let tokens: UInt64
             let estimatedUsd: String?
             let basis: Basis?
-            var basisLabel: String? {
+            func basisLabel(custom: Bool) -> String? {
                 switch basis {
                 case .log: return "日志费用"
-                case .rates: return "内置单价"
-                case .mixed: return "日志与单价"
+                case .rates: return custom ? "自定义单价" : "内置单价"
+                case .mixed: return custom ? "日志与自定义单价" : "日志与单价"
                 case .unpriced: return "未计价"
                 case nil: return nil
                 }
             }
         }
+        let trend: Trend?
         let models: [Model]?
         let partial: Bool?
         let estimatedUsd: String?
@@ -126,6 +168,20 @@ struct Snapshot: Decodable {
         let total, uncached, cached, output: UInt64
         let cacheWrite: UInt64?
         let buckets: [UInt64]
+        var hitRate: Double? {
+            total > output ? Double(cached) / Double(total - output) : nil
+        }
+
+        func filtered(by name: String) -> Self {
+            guard let model = models?.first(where: { $0.name == name }), let series = model.trend else { return self }
+            let parts = series.totals
+            return Self(trend: series, models: [model], partial: model.estimatedUsd == nil,
+                        estimatedUsd: model.estimatedUsd, hours: hours, period: period, bucketStarts: bucketStarts,
+                        firstObservedAt: series.first, total: model.tokens, uncached: parts[0], cached: parts[1],
+                        output: parts[2], cacheWrite: parts[3], buckets: series.parts.map { $0.reduce(0, +) },
+                        observedAt: series.last)
+        }
+
         var valid: Bool {
             func matches(_ values: [UInt64]) -> Bool {
                 var rest = total
@@ -135,16 +191,39 @@ struct Snapshot: Decodable {
                 }
                 return rest == 0
             }
+            if let trend {
+                guard trend.valid(count: buckets.count, total: total, price: estimatedUsd),
+                      trend.totals == [uncached, cached, output, cacheWrite ?? 0],
+                      trend.parts.map({ $0.reduce(0, +) }) == buckets,
+                      trend.first == firstObservedAt, trend.last == observedAt else { return false }
+            }
             if let models {
                 guard matches(models.map(\.tokens)), Set(models.map(\.name)).count == models.count,
                       partial == models.contains(where: { $0.estimatedUsd == nil }) else { return false }
                 var sum: Decimal?
                 for model in models {
                     guard model.tokens > 0, !model.name.isEmpty, model.name.utf8.count <= 80 else { return false }
+                    if let detail = model.trend {
+                        guard detail.valid(count: buckets.count, total: model.tokens, price: model.estimatedUsd),
+                              let first = detail.first, let last = detail.last,
+                              first >= (firstObservedAt ?? 0), last <= (observedAt ?? 0) else { return false }
+                    }
                     if let basis = model.basis, (basis == .unpriced) != (model.estimatedUsd == nil) { return false }
                     if let cost = model.estimatedUsd {
                         guard let amount = Decimal(string: cost), amount >= 0 else { return false }
                         sum = (sum ?? 0) + amount
+                    }
+                }
+                if let trend {
+                    var remaining = trend.parts
+                    for model in models {
+                        guard let detail = model.trend else { return false }
+                        for i in buckets.indices {
+                            for j in 0..<4 {
+                                guard remaining[i][j] >= detail.parts[i][j] else { return false }
+                                remaining[i][j] -= detail.parts[i][j]
+                            }
+                        }
                     }
                 }
                 guard sum == estimatedUsd.flatMap({ Decimal(string: $0) }) else { return false }
@@ -166,7 +245,7 @@ struct Snapshot: Decodable {
         }
         let observedAt: Int64?
     }
-    struct Widget: Decodable {
+    struct Widget: Codable {
         let account, source, balance, title, primary, secondary, freshness, state, severity: String
         let a11ySummary: String
     }
@@ -197,6 +276,9 @@ struct Snapshot: Decodable {
         guard Set(sources.map(\.id)).count == sources.count,
               sources.allSatisfy({ Set($0.balances.map(\.id)).count == $0.balances.count })
         else { throw Failure.invalidReference }
+        if let prices = snapshot.dashboard.builtinPrices, !prices.values.allSatisfy(\.valid) {
+            throw Failure.invalidReference
+        }
         if let agents = snapshot.dashboard.agentUsage {
             guard !agents.isEmpty, Set(agents.map(\.source)).count == agents.count else {
                 throw Failure.invalidReference

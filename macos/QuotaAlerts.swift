@@ -142,3 +142,20 @@ extension Tray: UNUserNotificationCenterDelegate {
         completionHandler()
     }
 }
+
+enum QuotaMeter {
+    static func remaining(_ used: Double) -> Double { min(100, max(0, 100 - used)) }
+
+    static func remainingText(_ used: Double) -> String {
+        let value = remaining(used)
+        if value > 0 && value < 0.1 { return "<0.1%" }
+        return value.formatted(.number.precision(.fractionLength(0...1))) + "%"
+    }
+
+    static func resetText(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let day = calendar.isDateInToday(date) ? "今天" : calendar.isDateInTomorrow(date) ? "明天" :
+            date.formatted(.dateTime.month(.twoDigits).day(.twoDigits))
+        return day + " " + date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) + " 重置"
+    }
+}

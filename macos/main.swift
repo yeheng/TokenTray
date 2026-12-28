@@ -1,10 +1,12 @@
 import AppKit
-import SwiftUI
+import Combine
 import UserNotifications
 
 @MainActor
-final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
-    enum Pane { case overview, usage, accounts }
+final class Tray: NSObject, ObservableObject {
+    static var running: Tray?
+    private var changes: AnyCancellable?
+    private(set) var usageRevision = 0
     enum OverviewItem: Identifiable {
         case profile(Profile)
         case source(Snapshot.Source)
@@ -42,13 +44,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         if pin?.item == id { pin = nil }
         if detailID == id { detailID = nil }
     }
-    @Published var pane = Pane.overview {
-        didSet {
-            draftKeys.removeAll()
-            detailID = nil
-            if pane == .usage && oldValue != .usage { reload(opening: true) }
-        }
-    }
     private let preferences: UserDefaults
     private let credentials: CredentialStore
     private let credentialQueue = DispatchQueue(label: "tokentray.credentials", qos: .utility)
@@ -68,7 +63,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     @Published var overviewOrder: [String] {
         didSet { preferences.set(overviewOrder, forKey: "overviewOrder"); setIcon() }
     }
-    var draggingOverview: String?
     @Published var subscriptions: [String: Subscription] = [:] {
         didSet { setIcon(); scheduleExpiry(); scheduleRefreshTimer() }
     }
@@ -98,6 +92,14 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     init(preferences: UserDefaults = .standard, credentials: CredentialStore = KeychainStore()) {
         self.preferences = preferences
         self.credentials = credentials
+        if let data = preferences.data(forKey: "modelPrices") {
+            if let saved = try? JSONDecoder().decode([String: ModelPrice].self, from: data),
+               saved.values.allSatisfy(\.valid), tm_valid_prices(String(decoding: data, as: UTF8.self)) {
+                customPrices = saved
+            } else {
+                priceWarning = "无法读取自定义价格，暂用内置单价"
+            }
+        }
         alerts = preferences.data(forKey: "quotaAlerts").flatMap {
             try? JSONDecoder().decode(QuotaAlerts.self, from: $0)
         } ?? QuotaAlerts()
@@ -209,7 +211,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             problem = "密钥格式无效，请检查空格或换行"
             return
         }
-        draftKeys[id] = nil
         pendingKeys.insert(id)
         let token = revision[id, default: 0]
         let credentials = self.credentials
@@ -262,7 +263,6 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         forgetAlerts(for: "source:\(id)")
         preferences.set(true, forKey: "needsCredential:\(id)")
         revision[id, default: 0] += 1
-        draftKeys[id] = nil
         pendingKeys.remove(id)
         history[id] = nil
         send("reset_source", source: id)
@@ -414,15 +414,26 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
     private var revision: [String: Int] = [:]
     @Published private(set) var pendingKeys: Set<String> = []
     @Published var credentialProblem: String?
-    @Published var localSource = ""
-    @Published var usagePeriod = "1"
-    @Published var chart = UsageChart.Kind.bars
+    @Published private(set) var customPrices: [String: ModelPrice] = [:]
+    @Published private(set) var priceWarning: String?
+
+    func savePrice(_ price: ModelPrice?, for name: String) throws {
+        var prices = customPrices
+        prices[name] = price
+        let data = try JSONEncoder().encode(prices)
+        guard tm_valid_prices(String(decoding: data, as: UTF8.self)) else {
+            throw Snapshot.Failure.command("模型或价格无效")
+        }
+        preferences.set(data, forKey: "modelPrices")
+        customPrices = prices
+        priceWarning = nil
+        usageRevision += 1
+    }
+
     @Published var snapshot: Snapshot?
     @Published var problem: String?
-    @Published var draftKeys: [String: String] = [:]
     var engine: OpaquePointer?
     private var item: NSStatusItem!
-    private let popover = NSPopover()
     private var expiry: Timer?
     private var refreshTimer: Timer?
     private var nextLocal = Date.distantPast
@@ -453,35 +464,19 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         refreshTimer = timer
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    func start() {
         UNUserNotificationCenter.current().delegate = self
         verifyAlertPermission()
         ProcessInfo.processInfo.disableAutomaticTermination("menu bar app stays resident")
         ProcessInfo.processInfo.disableSuddenTermination()
-        // 菜单栏应用没有默认编辑菜单，快捷键通过响应链交给当前输入框。
-        let menu = NSMenu()
-        let edit = NSMenu(title: "编辑")
-        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        menu.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
-        NSApp.mainMenu = menu
-
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.target = self
         item.button?.action = #selector(toggle)
         item.button?.toolTip = "TokenTray"
-        popover.delegate = self
-        popover.behavior = .transient
-        popover.animates = false
-        let host = NSHostingController(rootView: Panel(tray: self))
-        host.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = host
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         setIcon()
-        guard let ptr = tm_engine_new() else { problem = "无法启动核心"; return }
-        engine = ptr
-        tm_subscribe(ptr, {
-            DispatchQueue.main.async { (NSApp.delegate as? Tray)?.reload() }
-        })
+        changes = objectWillChange.debounce(for: .milliseconds(25), scheduler: RunLoop.main)
+            .sink { tm_changed() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refresh),
             name: NSWorkspace.didWakeNotification, object: nil)
         hasLaunched = true
@@ -489,37 +484,31 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         loadCredentials()
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        expiry?.invalidate()
-        let ptr = engine
-        engine = nil
-        tm_engine_free(ptr)
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        detailID = nil
-        draftKeys.removeAll()
-    }
-
     @objc private func toggle() {
-        if popover.isShown {
-            popover.performClose(nil)
-        } else if let button = item.button {
-            verifyAlertPermission()
-            reload(opening: true)
-            NSApp.activate(ignoringOtherApps: true)
-            let bottom: NSRectEdge = button.isFlipped ? .maxY : .minY
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: bottom)
-            popover.contentViewController?.view.window?.makeKey()
+        if NSApp.currentEvent?.type == .rightMouseUp, let button = item.button {
+            let menu = NSMenu()
+            menu.addItem(withTitle: "打开 TokenTray", action: #selector(show), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "退出", action: #selector(quit), keyEquivalent: "q").target = self
+            menu.popUp(positioning: nil, at: .zero, in: button)
+        } else { show() }
+    }
+
+    @objc private func quit() { tm_quit() }
+
+    @objc private func show() {
+        verifyAlertPermission()
+        reload()
+        NSApp.activate(ignoringOtherApps: true)
+        if !tm_show() {
+            let alert = NSAlert()
+            alert.messageText = "无法打开 TokenTray 窗口"
+            alert.runModal()
         }
     }
 
     func showAlertTarget(_ target: String) {
         guard hasLaunched else { return }
-        pane = .overview
-        if !popover.isShown { toggle() }
+        show()
         if overviewItems.contains(where: { $0.id == target }) { detailID = target }
     }
 
@@ -599,11 +588,13 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         item.button?.image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: status.summary)
     }
 
-    func reload(opening: Bool = false) {
+    func reload() {
         guard let engine else { return }
         do {
-            let usage = pane == .usage && (opening || popover.isShown)
-            let view = try Snapshot.decode(takeJSON(usage ? tm_snapshot_json(engine) : tm_overview_json(engine)))
+            let view = try Snapshot.decode(takeJSON(tm_overview_json(engine)))
+            if snapshot?.dashboard.usageFetching == true && view.dashboard.usageFetching != true {
+                usageRevision += 1
+            }
             for source in view.accounts.flatMap(\.sources) where !source.fetching && source.cadenceMs != nil {
                 if let stamp = source.fetchedAt {
                     if source.needsAuthorization && !preferences.bool(forKey: "needsCredential:\(source.id)") {
@@ -655,7 +646,7 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
         }
     }
 
-    @objc private func clockTick() { reload() }
+    @objc private func clockTick() { usageRevision += 1; reload() }
     @objc func refresh() {
         nextLocal = .distantPast
         scheduledRefresh()
@@ -691,6 +682,10 @@ final class Tray: NSObject, NSApplicationDelegate, NSPopoverDelegate, Observable
             }
             if result.error != nil { throw Snapshot.Failure.command("请求无效，请检查输入") }
             reload()
+            // A cached scan can finish before the first overview read.
+            if (command == "refresh_local" || command == "refresh_codex") && snapshot?.dashboard.usageFetching == false {
+                usageRevision += 1
+            }
             return result.status != "busy"
         } catch {
             problem = error.localizedDescription
@@ -760,6 +755,16 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         period["buckets"] = [period["total"]!]
         period["period"] = "today"
         let today = period
+        let stamp = sample.generatedAt - 60_000
+        func trend(_ parts: [Int], _ cost: String) -> [String: Any] {
+            ["parts": [parts], "costs": [cost], "first": stamp, "last": stamp, "records": 1]
+        }
+        period["first_observed_at"] = stamp
+        period["trend"] = trend([13000, 20100, 4950, 0], "0.2706400000")
+        var models = period["models"] as! [[String: Any]]
+        models[0]["trend"] = trend([5000, 19100, 3950, 0], "0.2416400000")
+        models[1]["trend"] = trend([8000, 1000, 1000, 0], "0.0290000000")
+        period["models"] = models
         period["period"] = "month"
         calendarAgent["calendar_windows"] = [today, period]
         dashboard["agent_usage"] = [calendarAgent]
@@ -768,6 +773,19 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         let periods = current.dashboard.agents[0].periods
         precondition(periods.map(\.id) == ["1", "3", "7", "24", "168", "720", "today", "month"])
         precondition(periods[6].label == "今天" && periods[7].bucketLabel == "每天")
+        let selected = periods[7].filtered(by: "gpt-5.4")
+        precondition(selected.valid && selected.buckets == [10000] && selected.hitRate == 1.0 / 9)
+        precondition(selected.estimatedUsd == "0.0290000000" && selected.models?.count == 1)
+        period["trend"] = trend([13000, 20100, 4950], "0.2706400000")
+        calendarAgent["calendar_windows"] = [today, period]
+        dashboard["agent_usage"] = [calendarAgent]
+        fixture["dashboard"] = dashboard
+        do {
+            _ = try Snapshot.decode(JSONSerialization.data(withJSONObject: fixture))
+            fatalError("accepted incomplete Token components")
+        } catch Snapshot.Failure.invalidReference {}
+        period = today
+        period["period"] = "month"
         period["bucket_starts"] = [sample.generatedAt, sample.generatedAt]
         calendarAgent["calendar_windows"] = [today, period]
         dashboard["agent_usage"] = [calendarAgent]
@@ -843,6 +861,26 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = MemoryStore()
         let tray = Tray(preferences: defaults, credentials: store)
+        let builtins = initial.dashboard.builtinPrices!
+        precondition(builtins["gpt-5.4"]?.standard == [25000, 2500, 150000, nil, nil])
+        precondition(builtins["gpt-5.4"]?.long?[0] == 50000)
+        precondition(ModelPrice.parse(["2.5", "0.0001", "30", "0", ""]) == [25000, 1, 300000, 0, nil])
+        for invalid in ["-1", "NaN", "1.2abc", "0.00001", "429496.7296"] {
+            precondition(ModelPrice.parse([invalid]) == nil)
+        }
+        let custom = ModelPrice(standard: [10000, 0, 20000, nil, nil], long: nil)
+        tray.engine = engine
+        try! tray.savePrice(custom, for: "glm-test")
+        precondition(Tray(preferences: defaults, credentials: store).customPrices["glm-test"] == custom)
+        do {
+            try tray.savePrice(custom, for: "unknown")
+            fatalError("accepted an ambiguous price")
+        } catch {
+            precondition(tray.customPrices == ["glm-test": custom])
+        }
+        try! tray.savePrice(nil, for: "glm-test")
+        precondition(Tray(preferences: defaults, credentials: store).customPrices.isEmpty)
+        tray.engine = nil
         let start = Date(timeIntervalSince1970: 1_000)
         let window = Tray.MenuPin(item: "profile:test", window: "week")
         var rule = QuotaAlerts(.critical)
@@ -886,9 +924,6 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         tray.addSource(keyed[0])
         tray.addSource(keyed[0])
         precondition(tray.addedSources.map(\.id) == ["credits"])
-        tray.draftKeys["credits"] = "test"
-        tray.pane = .accounts
-        precondition(tray.draftKeys.isEmpty)
         tray.addSource(initial.accounts[0].sources[0])
         let restored = Tray(preferences: defaults, credentials: store)
         restored.snapshot = initial
@@ -968,10 +1003,9 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         restored.pin = .init(item: "source:credits", window: "credit")
         precondition(restored.menuStatus(at: sampleTime).summary.contains("$42.18"))
         restored.snapshot = initial
-        restored.draftKeys["credits"] = "test"
         for id in restored.sourceIDs { restored.removeSource(id) }
         for profile in restored.profiles { restored.remove(profile.id) }
-        precondition(restored.draftKeys.isEmpty && restored.overviewEmpty)
+        precondition(restored.overviewEmpty)
         let removed = Tray(preferences: defaults, credentials: store)
         precondition(removed.sourceIDs.isEmpty && removed.profiles.isEmpty && removed.pin == nil)
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -984,6 +1018,11 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         precondition(persisted.addedSources.isEmpty && persisted.savedKeys.contains("siliconflow"))
         precondition(persisted.savedSessions.contains("cursor"))
+        let publicState = try! persisted.webRequest(#"{"op":"state"}"#)
+        precondition(publicState.contains("siliconflow") && !publicState.contains("test-only") &&
+                     !publicState.contains("WorkosCursorSessionToken"))
+        precondition((try? persisted.webRequest(#"{"op":"interval","value":-1}"#)) == nil)
+        precondition((try? persisted.webRequest(#"{"op":"session"}"#)) == nil)
         let restoredJar = String(decoding: try! takeJSON(tm_session_json(engine, "cursor")), as: UTF8.self)
         precondition(restoredJar.contains("WorkosCursorSessionToken"))
         let api = keyed.first { $0.id == "siliconflow" }!
@@ -1028,9 +1067,25 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
     print("Swift fixtures, overview, quota alerts, scheduling, credential lifecycle, version rejection and Rust ABI passed")
 } else {
     MainActor.assumeIsolated {
-        let app = NSApplication.shared
-        let delegate = Tray()
-        app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+        guard let engine = tm_engine_new() else { fatalError("无法启动核心") }
+        Tray.running = Tray()
+        Tray.running?.engine = engine
+        tm_subscribe(engine, {
+            DispatchQueue.main.async { Tray.running?.reload() }
+        })
+        tm_run(engine, { MainActor.assumeIsolated { Tray.running?.start() } }, { request in
+            let reply: String? = MainActor.assumeIsolated {
+                guard let request, let tray = Tray.running else { return nil }
+                do { return try tray.webRequest(String(cString: request)) }
+                catch {
+                    let failure = ["error": error.localizedDescription]
+                    guard let data = try? JSONEncoder().encode(failure) else { return nil }
+                    return String(decoding: data, as: UTF8.self)
+                }
+            }
+            return reply.flatMap { strdup($0) }
+        })
+        Tray.running = nil
+        tm_engine_free(engine)
     }
 }

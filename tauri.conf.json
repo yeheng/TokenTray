@@ -1,0 +1,19 @@
+{
+  "productName": "TokenTray",
+  "version": "0.1.0",
+  "identifier": "local.tokentray.app",
+  "build": { "frontendDist": "web/dist" },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-src 'none'; base-uri 'none'",
+      "capabilities": [
+        {
+          "identifier": "console",
+          "windows": ["main"],
+          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+        }
+      ]
+    }
+  }
+}

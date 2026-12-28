@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict'
+import { readFileSync, mkdirSync } from 'node:fs'
+import { webkit } from 'playwright'
+
+const sample = JSON.parse(readFileSync('../fixtures/snapshot.json'))
+const now = Date.now()
+const models = ['claude-opus-4-6', 'claude-sonnet-4-6'].map((name, k) => {
+  const parts = Array.from({ length: 30 }, (_, i) => {
+    const n = i === 5 || i === 6 ? 0 : Math.round(21 + 13 * Math.sin(i / 2 + k) + 7 * Math.cos(i * 3))
+    return [2300 * n, (82000 + 6000 * (i % 5)) * n, 12000 * n, (2400 + i * 70) * n]
+  })
+  const costs = parts.map(([a]) => (a / 5673).toFixed(4))
+  return {
+    name,
+    tokens: parts.flat().reduce((a, b) => a + b),
+    estimated_usd: String(costs.reduce((a, b) => a + Number(b), 0)),
+    basis: 'rates',
+    trend: {
+      parts,
+      costs,
+      sessions: 24,
+      records: 513,
+      subagent: 9583000,
+      write_usd: '12',
+      first: now - 29 * 86400000,
+      last: now,
+    },
+  }
+})
+const [a, b] = models.map((m) => m.trend)
+const windowData = {
+  hours: 720,
+  models,
+  total: models[0].tokens + models[1].tokens,
+  estimated_usd: String(Number(models[0].estimated_usd) + Number(models[1].estimated_usd)),
+  trend: {
+    ...a,
+    parts: a.parts.map((row, i) => row.map((n, j) => n + b.parts[i][j])),
+    costs: a.costs.map((n, i) => String(Number(n) + Number(b.costs[i]))),
+    sessions: 48,
+    records: 1026,
+  },
+}
+const report = {
+  generated_at: now,
+  builtin_prices: Object.fromEntries(
+    models.map((m) => [m.name, { standard: [50000, 5000, 250000, 62500, 100000] }]),
+  ),
+  agent_usage: [
+    {
+      label: 'Claude Code',
+      source: 'claude-code',
+      pricing_as_of: '2026-12-25',
+      windows: [windowData],
+      fetched_at: now,
+    },
+    { label: 'Codex', source: 'codex-rollout', windows: [], error: 'no_data' },
+  ],
+}
+const catalog = sample.accounts
+  .flatMap((a) => a.sources)
+  .map((s) => ({
+    ...s,
+    adapterVersion: s.adapter_version,
+    fetchedAt: now,
+    balances: s.balances.map((b) => ({
+      ...b,
+      observedAt: now - 60000,
+      resetsAt: b.resets_at ? now + 1800000 : undefined,
+    })),
+  }))
+const state = {
+  updated: now,
+  profiles: [],
+  subscriptions: {},
+  messages: {},
+  catalog,
+  sourceIDs: catalog.map((s) => s.id),
+  order: catalog.map((s) => 'source:' + s.id),
+  widgets: sample.dashboard.widgets,
+  saved: ['credits'],
+  refreshable: ['credits'],
+  pending: [],
+  needsAuth: [],
+  interval: 30,
+  threshold: 0,
+  problems: [],
+  customPrices: {},
+  usageRevision: 0,
+}
+const browser = await webkit.launch()
+try {
+  const page = await browser.newPage({
+    viewport: { width: 1120, height: 750 },
+    colorScheme: 'dark',
+    locale: 'zh-CN',
+  })
+  page.setDefaultTimeout(5000)
+  const errors = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.route('**/*', (route) => {
+    const path = new URL(route.request().url()).pathname
+    return route.fulfill({ path: 'dist' + (path === '/' ? '/index.html' : path) })
+  })
+  await page.addInitScript(
+    ({ state, report }) => {
+      window.events = {}
+      window.reports = 0
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: (fn) => fn,
+        invoke: async (cmd, { input, event, handler }) => {
+          if (cmd === 'plugin:event|listen') return (window.events[event] = handler)
+          if (cmd === 'usage_report') {
+            window.reports++
+            return report
+          }
+          if (input.op === 'state') return JSON.stringify(state)
+          window.command = input
+          if (input.op === 'interval') state.interval = input.value
+          if (input.op === 'pin') state.pin = { item: input.id, window: input.target }
+          if (input.op === 'price') {
+            state.customPrices[input.id] = {
+              standard: input.standard.map((n) => (n === '' ? null : Number(n) * 10000)),
+            }
+            state.usageRevision++
+          }
+          return '{}'
+        },
+      }
+    },
+    { state, report },
+  )
+  await page.goto('https://tokentray.test/')
+  const click = (name) => page.getByRole('button', { name, exact: true }).first().click()
+  const shot = async (name) => {
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll('.chart canvas')].every(canvas =>
+        Math.abs(canvas.clientWidth - canvas.closest('.chart').clientWidth) <= 1,
+      ),
+    )
+    mkdirSync('test-results', { recursive: true })
+    await page.screenshot({ path: 'test-results/' + name + '.png' })
+    const overflow = await page.evaluate(() =>
+      [...document.querySelectorAll('main *')].filter(el => el.getBoundingClientRect().right > innerWidth + 1)
+        .map(el => el.tagName + '.' + el.className),
+    )
+    assert.deepEqual(overflow, [], name)
+  }
+  await page.getByText('剩余 22%').waitFor()
+  await click(catalog[0].label)
+  await click('菜单栏关注')
+  await page.getByText('取消关注').waitFor()
+  assert.equal(await page.evaluate(() => window.reports), 0)
+  await shot('overview')
+  await click('用量分析')
+  await page.waitForFunction(() => document.querySelectorAll('canvas').length === 2)
+  await shot('usage')
+  await page.locator('.chart').first().press('ArrowLeft')
+  await page.selectOption('.filters label:nth-child(2) select', models[1].name)
+  await page.getByText('513', { exact: true }).waitFor()
+  for (const tab of ['柱状图', '折线图', '饼图', '总览']) await click(tab)
+  await page.evaluate(() => window.events.hidden())
+  await page.waitForFunction(() => !document.querySelector('canvas'))
+  await page.evaluate(() => window.events.shown())
+  await page.waitForFunction(() => document.querySelectorAll('canvas').length === 2)
+  await page.setViewportSize({ width: 760, height: 600 })
+  await page.emulateMedia({ colorScheme: 'light' })
+  await shot('small')
+  await click('模型明细')
+  await click('配置')
+  await page.getByLabel('未缓存输入标准单价').fill('0.3456')
+  await page.getByLabel('缓存读取标准单价').fill('0')
+  await page.getByLabel('输出标准单价').fill('')
+  await click('保存价格')
+  await page.getByText('价格已保存').waitFor()
+  const edit = await page.evaluate(() => window.command)
+  assert.deepEqual([edit.id, ...edit.standard.slice(0, 3)], [models[1].name, '0.3456', '0', ''])
+  await page.getByRole('checkbox').check()
+  await page.setViewportSize({ width: 1120, height: 750 })
+  await shot('prices')
+  await click('账号管理')
+  await shot('accounts')
+  await click('移除')
+  await click('取消')
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  await click('设置')
+  await page.locator('select').first().selectOption('0')
+  assert.equal((await page.evaluate(() => window.command)).value, 0)
+  await click('用量分析')
+  await page.locator('select').first().selectOption('codex-rollout')
+  await page.getByText('此时段没有用量记录').waitFor()
+  assert.deepEqual(errors, [])
+  console.log('WebKit navigation, charts, filters, lifecycle, prices and settings passed')
+} finally {
+  await browser.close()
+}

@@ -1,0 +1,21 @@
+{
+  "name": "tokentray-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "node test.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "vue": "3.5.47",
+    "echarts": "5.6.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.0.10",
+    "vite": "8.3.6",
+    "typescript": "5.9.3",
+    "vue-tsc": "3.3.14",
+    "playwright": "1.66.0"
+  }
+}
