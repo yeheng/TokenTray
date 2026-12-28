@@ -19,3 +19,5 @@ bool tm_show(TrayAnchor anchor, bool toggle, void (*configure)(void *), void (*b
 void tm_hide(bool blur);
 void tm_changed(void);
 void tm_quit(void);
+char *tm_credential_read(const char *account);
+bool tm_credential_write(const char *account, const char *value);

@@ -26,6 +26,29 @@ const intervals: Record<number, string> = { 0: '关闭', 10: '10 秒', 30: '30 �
 const agent = computed(() => report.value?.agent_usage.find((a) => a.source === tool.value))
 const updated = computed(() => (page.value === 'usage' ? agent.value?.fetched_at : state.value?.updated))
 const scanning = computed(() => page.value === 'usage' && state.value?.scanning)
+const dialog = ref<HTMLDialogElement>()
+const field = ref<HTMLInputElement>()
+const credentialID = ref('')
+const source = computed(() => state.value?.catalog.find(a => a.id === credentialID.value))
+function connect(id: string) {
+  const entry = state.value?.catalog.find(a => a.id === id)
+  if (entry?.loginUrl) return act('connect', { id })
+  if (!entry?.secretLabel) return
+  credentialID.value = id
+  dialog.value?.showModal()
+  field.value?.focus()
+}
+function clearToken() {
+  if (field.value) field.value.value = ''
+  credentialID.value = ''
+  dialog.value?.close()
+}
+function saveToken() {
+  if (!source.value || !field.value?.reportValidity()) return
+  act('saveToken', { id: source.value.id, token: field.value.value })
+  clearToken()
+}
+watch(showing, shown => { if (!shown) clearToken() })
 function refresh() {
   if (page.value === 'usage') act('scan', { id: tool.value || undefined })
   else if (page.value === 'overview') act('refresh')
@@ -152,10 +175,11 @@ onMounted(async () => {
           v-if="page === 'overview'"
           :s="state"
           v-model:detail="detail"
+          @connect="connect"
           @accounts="page = 'accounts'"
           @usage="page = 'usage'"
         />
-        <Accounts v-else-if="page === 'accounts'" :s="state" />
+        <Accounts v-else-if="page === 'accounts'" :s="state" @connect="connect" />
         <div v-else-if="page === 'settings'" class="panel list">
           <label class="row"
             ><span
@@ -206,4 +230,17 @@ onMounted(async () => {
       </template>
     </section>
   </main>
+  <dialog ref="dialog" class="token" aria-labelledby="credential-title" @cancel.prevent="clearToken">
+    <h2 id="credential-title">{{ source?.label }}</h2>
+    <p>凭据在本机加密保存，启动时自动解锁。请优先使用只读权限。</p>
+    <label>{{ source?.secretLabel }}
+      <input ref="field" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+        required maxlength="4096" pattern="[!-~]+" title="请填写不含空格的 API Token"
+        @keydown.enter.prevent="saveToken" />
+    </label>
+    <div class="row">
+      <button class="push" @click="clearToken">取消</button>
+      <button class="primary" @click="saveToken">保存并查询</button>
+    </div>
+  </dialog>
 </template>

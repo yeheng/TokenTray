@@ -51,7 +51,15 @@ final class Tray: NSObject, ObservableObject {
     @Published private(set) var savedSessions: Set<String> = []
     private var sessionCache: [String: String] = [:]
     private var credentialsLoaded = false
-    private var loginWindows: [String: BrowserLogin] = [:]
+    private var legacySources: Set<String> = [] {
+        didSet {
+            if oldValue != legacySources { preferences.set(Array(legacySources), forKey: "legacySources") }
+        }
+    }
+    var importable: Set<String> {
+        legacySources.intersection(sourceIDs).subtracting(savedKeys).subtracting(savedSessions)
+            .subtracting(pendingKeys).filter { !preferences.bool(forKey: "needsCredential:\($0)") }
+    }
     @Published var profiles: [Profile] {
         didSet {
             if let data = try? JSONEncoder().encode(profiles) {
@@ -89,7 +97,7 @@ final class Tray: NSObject, ObservableObject {
         }
     }
 
-    init(preferences: UserDefaults = .standard, credentials: CredentialStore = KeychainStore()) {
+    init(preferences: UserDefaults = .standard, credentials: CredentialStore = EncryptedStore()) {
         self.preferences = preferences
         self.credentials = credentials
         if let data = preferences.data(forKey: "modelPrices") {
@@ -114,6 +122,13 @@ final class Tray: NSObject, ObservableObject {
             refreshInterval = 30
         }
         super.init()
+        // Snapshot pre-upgrade source IDs once. Newly added sources never touch Keychain.
+        if let previous = preferences.stringArray(forKey: "legacySources") {
+            legacySources = Set(previous)
+        } else {
+            legacySources = Set(sourceIDs.filter { $0 != "codex-rollout" })
+            preferences.set(Array(legacySources), forKey: "legacySources")
+        }
     }
 
     var catalog: [Snapshot.Source] {
@@ -184,7 +199,6 @@ final class Tray: NSObject, ObservableObject {
 
     func removeSource(_ id: String) {
         clearOverviewSelection("source:\(id)")
-        loginWindows[id]?.cancel()
         sourceIDs.removeAll { $0 == id }
         if catalog.first(where: { $0.id == id })?.loginUrl != nil {
             removeSession(id)
@@ -216,7 +230,7 @@ final class Tray: NSObject, ObservableObject {
         let credentials = self.credentials
         credentialQueue.async {
             let account = Self.secretAccount(id)
-            let key = draft.isEmpty ? credentials.read(account) : draft
+            let key = draft.isEmpty ? (try? credentials.read(account)) : draft
             let saved = draft.isEmpty || credentials.write(account, draft)
             DispatchQueue.main.async {
                 guard self.revision[id, default: 0] == token else { return }
@@ -224,13 +238,14 @@ final class Tray: NSObject, ObservableObject {
                 guard !automatic || self.refreshInterval > 0 else { return }
                 guard let key else {
                     self.savedKeys.remove(id)
-                    self.credentialProblem = "无法从钥匙串读取密钥，请重新输入"
+                    self.credentialProblem = "无法读取本机加密密钥，请检查凭据文件"
                     done(false)
                     return
                 }
                 if saved {
                     self.savedKeys.insert(id)
                     if !draft.isEmpty {
+                        self.legacySources.remove(id)
                         self.preferences.removeObject(forKey: "needsCredential:\(id)")
                         self.credentialProblem = nil
                     }
@@ -253,13 +268,14 @@ final class Tray: NSObject, ObservableObject {
         credentialQueue.async {
             if !credentials.delete(account) {
                 DispatchQueue.main.async {
-                    self.credentialProblem = "钥匙串删除失败，请在“钥匙串访问”中检查 TokenTray 凭据"
+                    self.credentialProblem = "未能删除本机加密凭据，已暂停此来源的自动刷新"
                 }
             }
         }
     }
 
     private func resetSource(_ id: String) {
+        legacySources.remove(id)
         forgetAlerts(for: "source:\(id)")
         preferences.set(true, forKey: "needsCredential:\(id)")
         revision[id, default: 0] += 1
@@ -284,7 +300,7 @@ final class Tray: NSObject, ObservableObject {
     private func ready(_ source: Snapshot.Source) -> Bool {
         let id = source.id
         guard !source.fetching, !needsCredential(source), !pendingKeys.contains(id),
-              loginWindows[id] == nil, sourceIDs.contains(id) else { return false }
+              sourceIDs.contains(id) else { return false }
         return source.loginUrl != nil ? savedSessions.contains(id) : savedKeys.contains(id)
     }
 
@@ -320,6 +336,7 @@ final class Tray: NSObject, ObservableObject {
                 guard self.sessionCache[id] == json, self.revision[id, default: 0] == token else { return }
                 if saved {
                     self.savedSessions.insert(id)
+                    self.legacySources.remove(id)
                     if self.catalog.first(where: { $0.id == id })?.needsAuthorization == false {
                         self.preferences.removeObject(forKey: "needsCredential:\(id)")
                     }
@@ -340,19 +357,6 @@ final class Tray: NSObject, ObservableObject {
         saveSession(source, canonical)
         send("refresh_source", source: source)
         return true
-    }
-
-    func login(_ source: Snapshot.Source, onSuccess: @escaping () -> Void) {
-        guard loginWindows[source.id] == nil else { return }
-        guard let flow = BrowserLogin(tray: self, source: source, onFinish: { [weak self] ok in
-            self?.loginWindows[source.id] = nil
-            if ok { onSuccess() }
-        }) else {
-            problem = "无法打开登录页面"
-            return
-        }
-        loginWindows[source.id] = flow
-        flow.open()
     }
 
     private func applySession(source: String, cookies: String) -> Int? {
@@ -382,6 +386,35 @@ final class Tray: NSObject, ObservableObject {
         }
     }
 
+    func importLegacy(_ source: Snapshot.Source) throws {
+        let id = source.id
+        guard importable.contains(id), !source.fetching,
+              source.secretLabel != nil || source.loginUrl != nil else { throw Snapshot.Failure.invalidReference }
+        let session = source.loginUrl != nil
+        let account = session ? Self.sessionAccount(id) : Self.secretAccount(id)
+        let token = revision[id, default: 0]
+        pendingKeys.insert(id)
+        credentialQueue.async {
+            let value = LegacyImport.read(account)
+            DispatchQueue.main.async {
+                guard self.revision[id, default: 0] == token else { return }
+                self.pendingKeys.remove(id)
+                guard self.importable.contains(id) else { return }
+                guard let value, !value.isEmpty else {
+                    self.credentialProblem = "未能导入旧凭据，请重新授权"
+                    return
+                }
+                if session {
+                    if !self.acceptSession(source: id, cookies: value) {
+                        self.credentialProblem = "旧会话不可用，请重新登录"
+                    }
+                } else {
+                    self.submitKey(source, draft: value) { _ in }
+                }
+            }
+        }
+    }
+
     func loadCredentials() {
         guard !credentialsLoaded, let snapshot else { return }
         credentialsLoaded = true
@@ -391,9 +424,18 @@ final class Tray: NSObject, ObservableObject {
         let tokens = revision
         let credentials = self.credentials
         credentialQueue.async {
-            let keys = keyIDs.filter { credentials.read(Self.secretAccount($0)) != nil }
-            let sessions = sessionIDs.compactMap { id in
-                credentials.read(Self.sessionAccount(id)).map { (id, $0) }
+            let keys: Set<String>
+            let sessions: [(String, String)]
+            do {
+                keys = try keyIDs.filter { try credentials.read(Self.secretAccount($0)) != nil }
+                sessions = try sessionIDs.compactMap { id in
+                    try credentials.read(Self.sessionAccount(id)).map { (id, $0) }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.credentialProblem = "无法解密本机凭据，请检查设备密钥和凭据文件后重启。原文件已保留。"
+                }
+                return
             }
             DispatchQueue.main.async {
                 self.savedKeys.formUnion(keys.filter { self.revision[$0] == tokens[$0] })
@@ -529,7 +571,6 @@ final class Tray: NSObject, ObservableObject {
                 Tray.running?.configurePanel(Unmanaged<NSWindow>.fromOpaque(handle).takeUnretainedValue())
             }
         }, {
-            // A credential sheet takes key status from its parent.
             DispatchQueue.main.async {
                 guard let panel = Tray.running?.panel, panel.isVisible, !panel.isKeyWindow,
                       panel.attachedSheet == nil else { return }
@@ -879,14 +920,8 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
     let keyed = initial.accounts.flatMap(\.sources).filter { $0.secretLabel != nil }
     precondition(keyed.first?.secretLabel == "Billing 只读密钥")
     precondition(keyed.contains { $0.id == "deepseek" && $0.secretLabel == "API Key" })
-    guard let cookie = HTTPCookie(properties: [
-        .name: "WorkosCursorSessionToken", .value: "test-only", .domain: "cursor.com",
-        .path: "/", .secure: "TRUE"
-    ]), let encoded = BrowserLogin.encode([cookie], domains: ["cursor.com"]) else {
-        fatalError("cookie encoding failed")
-    }
+    let encoded = #"[{"name":"WorkosCursorSessionToken","value":"test-only","domain":"cursor.com","path":"/","secure":true,"http_only":false}]"#
     let cookieReply = try takeJSON(tm_session_set(engine, "cursor", encoded))
-    precondition(BrowserLogin.encode([cookie], domains: ["example.com"]) == nil)
     let cookieReplyText = String(decoding: cookieReply, as: UTF8.self)
     precondition(cookieReplyText.contains("\"status\":\"ok\"") && cookieReplyText.contains("\"count\":1"),
                  "unexpected reply: \(cookieReplyText)")
@@ -1064,6 +1099,9 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         precondition(restoredJar.contains("WorkosCursorSessionToken"))
         let api = keyed.first { $0.id == "siliconflow" }!
         persisted.addSource(api)
+        precondition(persisted.importable.isEmpty)
+        precondition((try? persisted.webRequest(#"{"op":"importLegacy","id":"siliconflow"}"#)) == nil)
+        precondition((try? persisted.webRequest(#"{"op":"saveToken","id":"siliconflow","token":""}"#)) == nil)
         persisted.refreshInterval = 0
         persisted.engine = nil
         persisted.refresh()
@@ -1092,7 +1130,7 @@ if CommandLine.arguments.dropFirst() == ["--check-codex"] || CommandLine.argumen
         persisted.removeSession("cursor")
         let clearedJar = String(decoding: try! takeJSON(tm_session_json(engine, "cursor")), as: UTF8.self)
         precondition(clearedJar == "[]")
-        // Simulate a stale entry left by a failed Keychain deletion.
+        // Simulate a stale entry left by a failed encrypted-store deletion.
         precondition(store.write("secret:siliconflow", "test-only"))
         let restarted = Tray(preferences: defaults, credentials: store)
         restarted.snapshot = initial

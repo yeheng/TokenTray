@@ -17,11 +17,12 @@ test-web: web-assets
 
 app: web-assets
 	cargo build --features desktop --locked $(if $(filter release,$(PROFILE)),--release)
-	mkdir -p $(APP)/Contents/MacOS
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp macos/Info.plist $(APP)/Contents/
+	cp icons/TokenTray.icns $(APP)/Contents/Resources/
 	swiftc $(OPT) -target $$(uname -m)-apple-macosx$(MACOSX_DEPLOYMENT_TARGET) -module-cache-path target/swift-cache \
 		-import-objc-header macos/TokenTray.h macos/*.swift target/$(PROFILE)/libtokentray.a \
-		-lsqlite3 -framework Security -framework SystemConfiguration -framework WebKit -framework ApplicationServices -framework Carbon -framework CoreVideo -liconv -o $(BIN)
+		-lsqlite3 -framework Security -framework SystemConfiguration -framework ApplicationServices -framework Carbon -framework CoreVideo -liconv -o $(BIN)
 	codesign --force --sign - $(if $(OPT),--options runtime) $(APP)
 	codesign --verify --strict $(APP)
 
@@ -29,7 +30,7 @@ run: app
 	open $(APP)
 
 test: app
-	cargo test --features desktop --locked $(if $(filter release,$(PROFILE)),--release)
+	cargo test --workspace --features desktop --locked $(if $(filter release,$(PROFILE)),--release)
 	$(BIN) --check fixtures/snapshot.json fixtures/token-usage.json
 
 release:

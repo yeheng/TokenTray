@@ -3983,9 +3983,22 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tempfile",
+ "tokentray-credentials",
  "tokio",
  "url",
  "walkdir",
+]
+
+[[package]]
+name = "tokentray-credentials"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "ring",
+ "serde_json",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]

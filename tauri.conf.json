@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "identifier": "local.tokentray.app",
   "build": { "frontendDist": "web/dist" },
+  "bundle": { "icon": ["icons/TokenTray.png", "icons/TokenTray.icns"] },
   "app": {
     "windows": [],
     "security": {

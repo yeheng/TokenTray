@@ -1,7 +1,7 @@
 # TokenTray 设计计划 v2.3（工作名）
 
 点击菜单栏图标查看各平台的**订阅额度窗口**与**按量消耗**。Rust 核心、Tauri 2 窗口和本地 Vue 3 页面共用一个应用进程，系统 WebKit 负责页面渲染。
-**先做 macOS**，保留 AppKit 菜单栏与原生凭据服务。Windows、Linux 的接入边界见 §12。
+**先做 macOS**，AppKit 负责菜单栏，Rust 负责跨平台凭据存储。Windows、Linux 的接入边界见 §12。
 
 调研核实日期：2026-12-24。来源标记：**[P]** 官方文档/仓库，**[S]** 二手来源，实现前需用真实账号复核。
 
@@ -93,7 +93,7 @@
 3. **不同量纲不相加**：默认禁止求和，仅开放 §7.3 允许的金额分组。
 4. **陈旧必须可见**：按 `observed_at` 判断，不看 `fetched_at`，因为刚读到的日志里可能是三天前的数据。超过 `stale_after_ms`（默认 2 倍周期）→ 降级显示，绝不把旧值当现值。
 5. **脚本提议，core 校验**：脚本输出的数值必须过 schema + 范围断言，越界按 `schema_changed` 停止显示该 balance。解析成功 ≠ 语义正确，范围正确也 ≠ 语义正确，所以另有语义检查（§6.1）。
-6. **密钥与 cookie 永不落 core 的磁盘**，只在发请求时由 shell 从钥匙串取回。
+6. **API Token 与 Cookie 只以密文持久化**。设备密钥单独存放，程序启动后可自动刷新。
 7. **能力最小化**：脚本只能访问它声明过、且用户授权过的操作、字段和密钥；core 强制执行。
 
 ---
@@ -107,7 +107,7 @@
 │  model      Snapshot / AccountView / BalanceView / WidgetView          │
 │  script     QuickJS：request() → core 执行 → parse() → 校验         │
 │  policy     能力执行器：操作白名单、字段白名单、密钥注入、超时、退避   │
-│  session    每账号 cookie jar（Keychain 持久化）+ 过期检测              │
+│  session    每来源 cookie jar（Rust 加密持久化）+ 过期检测              │
 │  runtime    tokio：每 (账号,源) 一个任务；信号量限流；手动刷新合并       │
 │  store      最近有效观测 + 前一条观测                            │
 │  widget     读配置 → 解析成 WidgetView（图表类型、降级、severity 都在这） │
@@ -115,7 +115,7 @@
 └───────────────▲────────────────────────────────────▲──────────────────┘
                 │ JSON + schema_version             │
 ┌───────────────┴────────────────────────────────────┴──────────────────┐
-│ macOS  AppKit / Keychain / 通知 / CLI 账号 / 独立网页登录窗口        │
+│ macOS  AppKit / 菜单栏 / 通知 / CLI 账号 / 独立网页登录窗口        │
 │ Tauri 2  本地页面命令 / 变更通知 / WKWebView 按需创建和回收          │
 │ Vue 3 + TypeScript  额度概览 / 用量分析 / 模型价格 / 账号管理 / 设置  │
 └───────────────────────────────────────────────────────────────────────┘
@@ -124,18 +124,18 @@
 ### 4.1 当前运行时与并发
 
 - Swift 按下一个到期时间调度本机扫描、远程来源与 CLI 查询。Rust 的 Tokio 运行时执行来源请求，阻塞工作线程负责日志读取与 QuickJS。CLI 使用独立的后台调用。
-- 同一远程来源同时最多一个请求。本机统计共用一次扫描，重复命令返回 `busy`。钥匙串读取期间也合并同一来源的刷新。
-- 移除来源使排队中的钥匙串回调失效，关闭对应登录窗。命令 `reset_source` 只接受内置远程来源 ID，不接受密钥。核心取消该来源的任务并清除结果、会话与重试时间，任务提交前核对身份。取消无法撤回已发出的请求。
+- 同一远程来源同时最多一个请求。本机统计共用一次扫描，重复命令返回 `busy`。读取凭据期间也合并同一来源的刷新。
+- 移除来源使排队中的凭据回调失效，关闭对应登录窗。命令 `reset_source` 只接受内置远程来源 ID，不接受密钥。核心取消该来源的任务并清除结果、会话与重试时间，任务提交前核对身份。取消无法撤回已发出的请求。
 - 观测更新后核心通知 Swift 读取新快照。面板打开、唤醒、陈旧和重置边界都会重新计算显示状态。关闭自动刷新仍会读取内存快照。
 - AppKit 使用 `tm_overview_json` 获取轻量快照。Tauri 复用引擎的 Tokio 运行时。`usage_report` 在锁内只克隆共享历史引用，随后在阻塞工作线程按时段与模型汇总。完整快照接口仍可用于离线自检。
 - Tauri 启动时没有窗口。首次点击菜单栏图标时按需创建无边框置顶 WebviewWindow。Swift 提供图标和当前屏幕工作区坐标，Rust 在 `src/tray_panel.rs` 计算面板位置并管理显示与回收。首次显示等待 Vue 回报内容高度，最迟 600 ms 后尝试显示。收起时隐藏并停止绘图，30 秒内重开会使旧回收任务失效。延时结束且仍隐藏时销毁面板，保留菜单栏调度。独立的网页登录窗口只在授权时存在。
-- Vite 构建静态资源并嵌入应用，运行时无需 HTTP 服务。图表模块仅在绘图时加载。面板只接受本地导航，默认禁止新窗口。网页通过 `action` 发出固定操作，Swift 验证来源、账号、价格与设置。密钥在原生安全输入框输入，网页只获得凭据状态。控制台地址由原生端根据来源 ID 查找和验证。
+- Vite 构建静态资源并嵌入应用，运行时无需 HTTP 服务。图表模块仅在绘图时加载。面板只接受本地导航，默认禁止新窗口。网页通过 `action` 发出固定操作，Swift 验证来源、账号、价格与设置。本地面板通过 `saveToken` 提交新密钥。返回值只包含凭据状态，面板无法读取已保存的密钥。控制台地址由原生端根据来源 ID 查找和验证。
 
 ### 4.2 边界
 
-[头文件](macos/TokenTray.h) 声明引擎、快照、通知、命令、会话、CLI 订阅和字符串释放接口。查询密钥单独借用 C 字符串，核心在函数返回前复制。命令和快照使用 JSON 和 `schema_version`，版本错误返回 `version_mismatch`。当前契约见[快照 Schema](snapshot.schema.json)和[示例快照](fixtures/snapshot.json)。
+[头文件](macos/TokenTray.h) 声明引擎、快照、通知、命令、会话、加密凭据、CLI 订阅和字符串释放接口。查询密钥单独借用 C 字符串，核心在函数返回前复制。命令和快照使用 JSON 和 `schema_version`，版本错误返回 `version_mismatch`。当前契约见[快照 Schema](snapshot.schema.json)和[示例快照](fixtures/snapshot.json)。
 
-引擎指针由 shell 独占。快照与命令响应由 core 分配，调用方复制后各调一次 `tm_string_free`。订阅仅发送无参数通知，回调不得等待主线程或重入销毁。shell 在主线程串行调用，销毁先停止入口、等待在途回调退出，返回后不再回调。已排到主线程的通知须检查引擎仍存在。Keychain 在 shell 后台队列访问，结果按来源和 generation 提交。
+引擎指针由 shell 独占。快照与命令响应由 core 分配，调用方复制后各调一次 `tm_string_free`。订阅仅发送无参数通知，回调不得等待主线程或重入销毁。shell 在主线程串行调用，销毁先停止入口、等待在途回调退出，返回后不再回调。已排到主线程的通知须检查引擎仍存在。shell 在后台队列访问加密凭据，结果按来源和 generation 提交。
 
 ---
 
@@ -243,7 +243,7 @@ export function parse([res], ctx) {     // 阶段二：只处理响应
 | 从浏览器导入 | 读 Chrome/Safari cookie 库 | **不做**：要访问「Chrome Safe Storage」钥匙串条目，弹窗形同钓鱼，且各浏览器加密格式易变 |
 
 core 侧：
-- **每账号独立 cookie jar**，整体作为一个 blob 存 Keychain；`Set-Cookie` 就地更新。当前实现内嵌登录，手动粘贴暂未提供；shell 把登录域内的 Cookie 交给 core，由 core 按 `meta.cookies` 过滤，快照与日志不包含 Cookie。
+- **每来源独立 cookie jar**，整体加密保存；`Set-Cookie` 就地更新。当前实现内嵌登录，手动粘贴暂未提供；shell 把登录域内的 Cookie 交给 core，由 core 按 `meta.cookies` 过滤，快照与日志不包含 Cookie。
 - cookie 只发给该来源获准的操作；账号之间 jar 不共享。
 - **401/403 → `session_expired`**（与 `auth_required` 区分），UI 给「重新登录」按钮 → shell 重开登录窗。
 - 登录窗规则：显示当前 URL；不注入 JS、不读页面内容、不捕获密码；只收声明域名的 cookie；每个账号独立 `WKWebsiteDataStore`（避免会话串号）。
@@ -356,8 +356,11 @@ show = "remaining"
 - **Anthropic Analytics 例外**：官方数据通常延迟 4 小时内、最长 24 小时，周期放宽到 1h，`observed_at` 取响应里的 `data_refreshed_at`，`stale_after_ms` 设为 24 小时。金额是**以美分计的字符串**；默认每页只有 20 行，取 `limit=1000`，仍有 `has_more` 就报错，不显示不完整的合计。
 - **退避**　按来源或 CLI 账号独立计时。HTTP 429 优先读取 `Retry-After` 的秒数或日期。无有效指示时，限流、断网或超时按来源周期指数退避并加入抖动，最长 30 分钟。限流等待期间暂停普通手动重试，网络错误可手动重试。成功后恢复常规周期。退避记录仅驻留内存。
 - **订阅额度与余额存储**：目前只驻留内存，启动重读。需要离线恢复时，SQLite 以 `(account_id, source_id, balance_id, observed_at)` 去重，保留最近有效观测及前一条。写入完整来源身份、版本、作用域、读取与观测时间、窗口身份、重置时间、measure、可信度和校验结果。失效标记与更新同事务保存，重启时校验配置和来源版本并重算状态，不复用缓存文案。暂不做 90 天历史和降采样。
-- **凭证**：API 密钥与每个来源的 cookie jar 以 Keychain 通用密码条目保存（服务 `local.tokentray.app`，账号 `secret:<source_id>` / `session:<source_id>`），由 shell 在后台队列读写；查询时 shell 从 Keychain 取出密钥传给 core，core 不落盘。cookie jar 由 core 通过 `tm_session_set` / `tm_session_json` 接收和回写（含响应 `Set-Cookie` 更新），启动时恢复，移除来源时清除；配置、SQLite、日志、快照里都没有凭证。
-- **授权恢复**　401/403 后暂停自动请求。概览提供「更新密钥」或「重新登录」，账号页的「管理」也可更换或移除凭据。偏好只记录需要重新授权的来源标记，重启时跳过失效或已移除的凭据。网页会话按声明域名筛选后交给 Rust 校验。服务端撤销最后一个 Cookie 时同步清理钥匙串。保存或删除失败会提示用户。
+- **凭据存储**　[跨平台 Rust 模块](credentials/src/lib.rs) 按 `secret:<source_id>` 和 `session:<source_id>` 保存 API Token 与 Cookie。首次保存时生成 32 字节随机密钥，写入当前用户的 `~/.tokentray/device.key`。密文文件为 `TokenTray/Credentials/tokens.enc`，位于 macOS 的 `~/Library/Application Support`、Windows 的 `%LOCALAPPDATA%` 或 Linux 的 `$XDG_DATA_HOME`（默认 `~/.local/share`）。
+- **文件格式**　使用 [ring 的 AES-256-GCM](https://docs.rs/ring/latest/ring/aead/struct.LessSafeKey.html)。文件包含带版本的标头、每次写入新生成的 12 字节随机 nonce、密文和认证标签。标头参与认证。读写加文件锁，先验证旧文件，再通过临时文件原子替换。密钥丢失或认证失败时保留原文件，停止写入。删除最后一项时移除密文，保留设备密钥。
+- **自动解锁**　macOS 和 Linux 限制目录和文件权限为 `0700` 和 `0600`，Windows 继承用户目录权限。设备密钥与密文[分开存储](https://cheatsheetseries.owasp.org/cheatsheets/Cryptographic_Storage_Cheat_Sheet.html#separation-of-keys-and-data)。能同时读取两份文件的程序也能解密。偏好、SQLite、日志和快照均不保存 Token 或 Cookie。
+- **旧版导入**　启动和刷新仅使用加密文件。升级前已添加的来源可在「账号管理」确认「导入旧凭据」，单次读取 macOS 钥匙串中 `local.tokentray.app` 对应条目，保存并查询。旧条目保留，也可跳过导入直接重新授权。CLI 登录状态仍由各 CLI 管理。
+- **授权恢复**　401/403 后暂停自动请求。概览提供「更新密钥」或「重新登录」，账号页的「管理」也可更换或移除凭据。偏好只记录需要重新授权的来源标记，重启时跳过失效或已移除的凭据。网页会话按声明域名筛选后交给 Rust 校验。服务端撤销最后一个 Cookie 时同步清理加密文件中的会话。保存或删除失败会提示用户。
 - **Admin key 权限过大**：接入文案要求最小权限；UI 标「组织级」。是否有只读变体需核实（见 §13）。
 
 ---
@@ -396,7 +399,7 @@ show = "remaining"
 
 ### 9.3 面板与交互
 
-面板贴在菜单栏图标下方，靠近屏幕边缘时在工作区内平移。概览、账号和设置宽 340 pt，高度按内容调整，上限 420 pt。用量分析和模型价格分别展开到 1060 × 640 pt 和 860 × 620 pt，尺寸受当前屏幕工作区限制。五个页面共用导航、配色和控件。再次点击图标、按 Esc 或失焦时收起。原生密钥输入框打开期间保留父面板。按 R 可刷新当前额度或所选工具的用量。
+面板贴在菜单栏图标下方，靠近屏幕边缘时在工作区内平移。概览、账号和设置宽 340 pt，高度按内容调整，上限 420 pt。用量分析和模型价格分别展开到 1060 × 640 pt 和 860 × 620 pt，尺寸受当前屏幕工作区限制。五个页面共用导航、配色和控件。再次点击图标、按 Esc 或失焦时收起。输入密钥时按 Esc 先取消输入。按 R 可刷新当前额度或所选工具的用量。
 
 **额度概览**　仅显示已连接的订阅账号与手动添加的来源。点击标题展开详情。拖动把手或右键展开排序操作。剩余比例用 34 格刻度显示，按已用 70%、90% 分别预警。剩余量小于 0.1% 且非零时显示 `<0.1%`。已重置时隐藏旧值，过期数据标明陈旧。
 
@@ -404,11 +407,11 @@ show = "remaining"
 
 **模型价格**　按模型搜索并修改或恢复单价。保留日志已有费用，其他请求按本机价格估算。未计价部分不计入美元合计。
 
-**账号管理**　添加账号、修改备注、授权、设置订阅自动刷新或移除来源。账号使用独立 CLI 登录目录。凭据通过原生服务管理。
+**账号管理**　添加账号、修改备注、授权、设置订阅自动刷新或移除来源。账号使用独立 CLI 登录目录。API Token 与网页会话由 Rust 加密保存。
 
 ### 9.4 设置
 
-选择自动刷新间隔、提醒阈值、管理菜单栏关注或退出应用。密钥和会话仅由原生服务处理。
+选择自动刷新间隔、提醒阈值、管理菜单栏关注或退出应用。
 
 ### 9.5 额度提醒
 
@@ -429,8 +432,8 @@ show = "remaining"
 - 「概览」只显示登录成功过的订阅账号和在「账号」中手动添加的来源。没有条目时只显示添加入口。菜单栏图标也只取已添加的条目。移除后立即隐藏，重启后保留选择和手动排序。
 - 「概览」手动刷新已连接的订阅账号，添加过「Codex · 本机日志」时也刷新该来源。本机额度按修改时间选取最近 12 个 rollout，每个最多读取末尾 2 MiB。取各文件最后一个包含默认额度组的事件，再按观测时间选最新一条。只识别 300 / 10080 分钟的窗口。超过一小时标陈旧，重置后隐藏数值。很长的非额度事件可能把有效记录挤出扫描范围。
 - 本机记录不区分登录账号。「用量」可选择 Codex、Claude Code、Grok Build、Pi、mcode 或 ZCode，查看今天、本月、最近 1、3、7、24 小时或 7、30 天的本机 Token 增量。各平台分别展示，不跨平台加总。切换图表不会联网。
-- 在「账号管理」添加来源后点「设置密钥」，在系统安全输入框中保存并查询。提交后保留来源 ID，每个接口最多一项；密钥保存在 macOS 钥匙串，再次在「概览」点刷新图标会直接使用已保存密钥刷新，无需二次确认；可在「账号管理」粘贴新密钥或移除已保存的密钥。两处都调用 `refresh_source`。OpenRouter、DeepSeek、SiliconFlow、Moonshot、MiniMax M Plan、GLM Coding Plan、Kimi Coding 共用 QuickJS 请求和解析流程。Rust 校验每步的 HTTPS 目标、方法和路径，向 Authorization 注入密钥，再用 reqwest 发送请求。提交或取消时清空安全输入框。OpenRouter 仅应使用 Billing 只读管理密钥，客户端无法核实实际权限。旧命令 `query_credits` 仍映射到 `credits`。
-- 当前仅加载内置脚本（额度/余额脚本与 `scripts/usage/` 下的本机用量解析脚本）。Cursor 使用内嵌 `WKWebView` 登录窗口：每次登录使用独立非持久数据存储，只把该来源声明域名的 Cookie 交给 core，core 按 `meta.cookies` 的名称和域名过滤校验。会话保存在 macOS 钥匙串，启动时恢复，刷新后的 `Set-Cookie` 回写钥匙串；移除来源时清除凭据。WKWebView 没有通行密钥所需的 `com.apple.developer.web-browser.public-key-credential` entitlement（需 Apple 批准和描述文件），依赖通行密钥的 Google 账号会退回密码页而无法在登录窗完成验证；手动粘贴 Cookie 与用户脚本、持久化授权仍在规划中。
+- 在「账号管理」添加来源后点「设置密钥」，在面板的密码框中保存并查询。提交后保留来源 ID，每个接口最多一项；密钥由 Rust 加密保存，再次在「概览」点刷新图标会直接使用已保存密钥刷新，无需二次确认；可在「账号管理」粘贴新密钥或移除已保存的密钥。两处都调用 `refresh_source`。OpenRouter、DeepSeek、SiliconFlow、Moonshot、MiniMax M Plan、GLM Coding Plan、Kimi Coding 共用 QuickJS 请求和解析流程。Rust 校验每步的 HTTPS 目标、方法和路径，向 Authorization 注入密钥，再用 reqwest 发送请求。提交、取消或收起面板时清空密码框。OpenRouter 仅应使用 Billing 只读管理密钥，客户端无法核实实际权限。旧命令 `query_credits` 仍映射到 `credits`。
+- 当前仅加载内置脚本（额度/余额脚本与 `scripts/usage/` 下的本机用量解析脚本）。Cursor 使用内嵌 `WKWebView` 登录窗口：每次登录使用独立非持久数据存储，只把该来源声明域名的 Cookie 交给 core，core 按 `meta.cookies` 的名称和域名过滤校验。会话加密保存，启动时恢复，刷新后的 `Set-Cookie` 同步加密回写；移除来源时清除凭据。WKWebView 没有通行密钥所需的 `com.apple.developer.web-browser.public-key-credential` entitlement（需 Apple 批准和描述文件），依赖通行密钥的 Google 账号会退回密码页而无法在登录窗完成验证；手动粘贴 Cookie 与用户脚本、持久化授权仍在规划中。
 - `make test-web` 在 Playwright WebKit 中测试前端，结果截图位于 `web/test-results/`。首次可在 `web` 目录运行 `npm ci` 和 `npx playwright install webkit`。
 - `make test` 构建应用并执行 Rust、Swift 离线测试。已有有效本机额度记录时，可运行 `target/TokenTray.app/Contents/MacOS/TokenTray --check-codex` 检查从读取、异步回调到 Swift 解码的完整路径，结果不打印个人用量。
 - 额度刻度显示剩余比例，超额时另列实际已用百分比，窗口重置后隐藏刻度。
@@ -495,7 +498,7 @@ show = "remaining"
 
 ### 后续顺序
 
-1. 先在真实设备检查首次登录、失效恢复、钥匙串拒绝、睡眠唤醒、断网与后台开销。
+1. 先在真实设备检查首次登录、失效恢复、密文损坏、设备密钥缺失、拒绝导入、睡眠唤醒、断网与后台开销。
 2. 核对真实账号的关注窗口、备注和来源详情，用完整日志复核跨月统计及估价依据。
 3. 在真机验证通知授权、锁屏隐私、跨周期去重和点击定位。正式分发前完成签名、公证、升级及回退检查。
 4. 自定义脚本、自由布局和 Windows 待权限边界与快照契约稳定后另行评估。
@@ -506,7 +509,7 @@ show = "remaining"
 |---|---|---|
 | **T0 复用评估**（1 天） | 评估 quotas、Codex App Server 与 rollout | 见下方取舍，真实账号验证单列 |
 | **M0 骨架** | Rust core + tokio + C ABI + 两个固定读取器（Codex rollout、OpenRouter）+ macOS 菜单栏 | 窗口换序、陈旧、无数据、唤醒过期、独立来源、负余额、版本错配、golden 测试；真实订阅窗口与真实余额分别验收 |
-| **M1 脚本与授权** | 先验证一个内置脚本和一个用户脚本，再扩展官方源、Claude statusline 转发、Keychain、定时退避、设置和脚本 CLI | 沙箱、超时、字段筛选、同域越权、重定向、429、恢复原配置、凭证隔离均有回归测试 |
+| **M1 脚本与授权** | 先验证一个内置脚本和一个用户脚本，再扩展官方源、Claude statusline 转发、凭据加密、定时退避、设置和脚本 CLI | 沙箱、超时、字段筛选、同域越权、重定向、429、恢复原配置、凭证隔离均有回归测试 |
 | **M2 会话认证** | WKWebView 登录 + cookie jar + `session_expired` 重新登录；多步请求 `next()`；至少 1 个 cookie 型源（Cursor 或火山控制台）跑通 | 登录后 cookie 只发往声明域名；401 后 UI 出现「重新登录」且恢复；cookie 不出现在日志/快照/配置，脚本也读不到 `Set-Cookie` |
 | **M3 可定制 dashboard** | 三种部件 + 编辑模式 + 配置校验 + 离线观测恢复 | 跨单位聚合被拒绝并指出是哪条；引用缺失 balance 显示 misconfigured 而非 0；>5 类的环形图自动降级为条形 |
 | **M4 本地源** | Codex rollout 补全（最小版已在 M0）、Claude Code JSONL（只有 token 用量，没有额度窗口） | 没有有效窗口时显示「无数据」而非 0；大文件走 core 预筛，对话内容不进 JS |
@@ -533,15 +536,15 @@ show = "remaining"
 - `make release` 构建并测试当前架构的优化版，生成 `target/release/TokenTray.app`，启用 Hardened Runtime，最低 macOS 13。开发版仍在 `target/TokenTray.app`。
 - `make dmg` 用临时签名生成 `target/release/TokenTray-<版本>-<架构>-local.dmg` 和校验文件。打包时只读挂载镜像、验证应用签名并运行包内自检，随后卸载。此包仅供本机验收。
 - 对外发布前先更新 `macos/Info.plist` 的版本和构建号。将 `DEVELOPER_ID_APPLICATION` 设为 Developer ID Application 证书全名，`NOTARY_PROFILE` 设为本机已配置的 notarytool 钥匙串配置名。`make notarize` 会对应用副本和镜像签名，上传镜像至 Apple 公证，等待结果、装订并核验凭证，执行 Gatekeeper 和挂载检查。通过后才输出不带 `-local` 的镜像。不会自动发布给用户。
-- 在镜像目录执行 `shasum -a 256 -c <镜像文件名>.sha256`。升级时退出程序、保留上一版应用，再替换应用。回退时退出新版并恢复上一版。不要删除账号目录、偏好或钥匙串。旧版的缓存保留期较短，再次升级只能从仍存在的原始日志回填。
+- 在镜像目录执行 `shasum -a 256 -c <镜像文件名>.sha256`。升级时退出程序、保留上一版应用，再替换应用。回退时退出新版并恢复上一版。保留账号目录、偏好、设备密钥、密文与旧钥匙串条目。旧版无法读取新版保存的密钥。旧版的缓存保留期较短，再次升级只能从仍存在的原始日志回填。
 - **不开 App Sandbox**：沙箱会挡住本地文件源（`~/.codex`、`~/.claude`）与 WKWebView 登录的数据存储。代价是不进 Mac App Store。
-- 读钥匙串 + 联网 + 持会话 cookie 的应用在 Gatekeeper 下会被重点盘问，签名与公证是发布前置。
+- 向外部分发 macOS 应用前应完成签名与公证。
 
 ---
 
 ## 12. 后续平台
 
-Windows 和 Linux 计划复用 `web/`、Tauri 命令和 Rust 核心。后续需分别接入原生托盘、密钥存储、通知、CLI 账号与登录服务，再测试 WebView2、WebKitGTK 和分发包。本次交付仅包含 macOS。
+Windows 和 Linux 计划复用 `web/`、Tauri 命令和 Rust 核心。加密凭据模块共用。后续需分别接入原生托盘、通知、CLI 账号与登录服务，再测试 WebView2、WebKitGTK 和分发包。本次交付仅包含 macOS。
 
 ## 13. 风险与待决
 
@@ -551,7 +554,7 @@ Windows 和 Linux 计划复用 `web/`、Tauri 命令和 Rust 核心。后续需�
 | **持活会话 cookie** | 凭证价值最高 | 不做浏览器导入；登录由用户亲眼完成；每账号独立 jar；只用于授权操作 |
 | 脚本/接口语义漂移 | 出现「可信的错数字」 | core 范围 + 语义检查，不通过即停止显示（v1 评审阻断项）；首次取数和低用量时仍可能漏过（§6.1） |
 | 组织级统计被误读成个人 | 看到陌生大额数字 | 强制 `scope` 标注 + 首次接入提示 |
-| Admin key 权限过大 | 泄露影响面大 | 最小权限文案 + 钥匙串保存 + 不日志；只读变体见下方缺口 |
+| Admin key 权限过大 | 泄露影响面大 | 最小权限文案 + 本地加密保存 + 不记录凭据日志；只读变体见下方缺口 |
 | 平台百分比黑盒 | 跨平台比较误导 | 禁止跨账号合计与排序；托盘只显示钉住项；「剩多少」不给编造绝对值 |
 | 小窗口容纳不下过多部件 | 可读性崩 | 部件 ≤8；环形 ≤5 类；密度档 8 |
 | QuickJS 单线程 | 脚本并发受限 | 先隔离运行，实测后再决定是否并行 |

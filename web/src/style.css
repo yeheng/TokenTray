@@ -600,3 +600,7 @@ nav .short { display: none }
   .chart { height: 210px }
   .big { font-size: 21px; margin: 2px 0 5px }
 }
+
+dialog.token { width: min(360px, 94vw); padding: 16px }
+.token label { display: grid; gap: 5px; margin-bottom: 16px }
+.token input { width: 100% }

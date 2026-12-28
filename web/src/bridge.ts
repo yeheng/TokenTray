@@ -62,6 +62,7 @@ export interface State {
   order: string[]
   widgets: Widget[]
   saved: string[]
+  importable: string[]
   needsAuth: string[]
   pending: string[]
   refreshable: string[]

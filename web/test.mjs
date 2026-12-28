@@ -62,6 +62,7 @@ const catalog = sample.accounts
   .map((s) => ({
     ...s,
     adapterVersion: s.adapter_version,
+    secretLabel: s.id === 'credits' ? 'API Token' : undefined,
     fetchedAt: now,
     balances: s.balances.map((b) => ({
       ...b,
@@ -78,8 +79,9 @@ const state = {
   sourceIDs: catalog.map((s) => s.id),
   order: catalog.map((s) => 'source:' + s.id),
   widgets: sample.dashboard.widgets,
-  saved: ['credits'],
-  refreshable: ['credits'],
+  saved: [],
+  importable: ['credits'],
+  refreshable: [],
   pending: [],
   needsAuth: [],
   interval: 30,
@@ -117,7 +119,15 @@ try {
             return report
           }
           if (input.op === 'state') return JSON.stringify(state)
+          if (input.op === 'saveToken') {
+            window.accepted = input.id === 'credits' && input.token === 'test-only-token'
+            return '{}'
+          }
           window.command = input
+          if (input.op === 'importLegacy') {
+            state.saved = state.refreshable = [input.id]
+            state.importable = []
+          }
           if (input.op === 'interval') state.interval = input.value
           if (input.op === 'pin') state.pin = { item: input.id, window: input.target }
           if (input.op === 'price') {
@@ -188,7 +198,32 @@ try {
   await click('账号管理')
   await page.waitForFunction(() => window.layout.page === 'accounts')
   await page.setViewportSize({ width: 340, height: 420 })
+  await click('导入旧凭据')
+  await click('取消')
+  assert.notEqual(await page.evaluate(() => window.command?.op), 'importLegacy')
+  await click('导入旧凭据')
+  await click('确认')
+  await page.getByText('已在本机加密保存').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.command), { op: 'importLegacy', id: 'credits' })
   await shot('accounts')
+  const field = page.locator('input[type=password]')
+  await click('更新密钥')
+  await field.fill('test-only-token')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'))
+  assert.equal(await field.inputValue(), '')
+  await click('更新密钥')
+  await shot('token')
+  await field.fill('test-only-token')
+  await page.evaluate(() => window.events.hidden())
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'))
+  assert.equal(await field.inputValue(), '')
+  await page.evaluate(() => window.events.shown())
+  await click('更新密钥')
+  await field.fill('test-only-token')
+  await click('保存并查询')
+  assert.equal(await field.inputValue(), '')
+  assert.equal(await page.evaluate(() => window.accepted), true)
   await click('移除')
   await click('取消')
   assert.equal(await page.locator('dialog[open]').count(), 0)

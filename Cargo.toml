@@ -1,3 +1,6 @@
+[workspace]
+members = ["credentials"]
+
 [package]
 name = "tokentray"
 version = "0.1.0"
@@ -7,6 +10,7 @@ edition = "2024"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+tokentray-credentials = { path = "credentials" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 libc = "0.2"
 ring = "0.17"

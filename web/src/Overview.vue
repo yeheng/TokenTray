@@ -4,7 +4,7 @@ import { act, busy, local, providers, stamp, time, type State } from './bridge'
 import Icon from './Icon.vue'
 const props = defineProps<{ s: State }>()
 const detail = defineModel<string>('detail', { required: true })
-defineEmits(['accounts', 'usage'])
+defineEmits(['accounts', 'usage', 'connect'])
 function closeMenu(event: KeyboardEvent) {
   if (!menu.value) return
   event.preventDefault()
@@ -175,7 +175,7 @@ watch(
           v-if="menu !== item.key"
           :class="{ push: !item.fetched || menu !== '' }"
           :disabled="item.disabled"
-          @click="act(item.action, { id: item.id })"
+          @click="item.action === 'connect' ? $emit('connect', item.id) : act(item.action, { id: item.id })"
         >
           <Icon v-if="item.button === '刷新'" name="refresh" />{{ item.button }}
         </button>

@@ -1,3 +1,4 @@
+mod credentials;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]

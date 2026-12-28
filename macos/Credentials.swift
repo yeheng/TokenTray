@@ -2,48 +2,41 @@ import Foundation
 import Security
 
 protocol CredentialStore: Sendable {
-    func read(_ account: String) -> String?
+    func read(_ account: String) throws -> String?
     func write(_ account: String, _ value: String) -> Bool
     func delete(_ account: String) -> Bool
 }
 
-struct KeychainStore: CredentialStore {
-    private static let service = "local.tokentray.app"
-
-    private func query(_ account: String) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: account,
-        ]
+struct EncryptedStore: CredentialStore {
+    func read(_ account: String) throws -> String? {
+        guard let pointer = tm_credential_read(account) else { throw CocoaError(.fileReadCorruptFile) }
+        defer { tm_string_free(pointer) }
+        return pointer.pointee == 0 ? nil : String(cString: pointer)
     }
 
-    func read(_ account: String) -> String? {
-        var query = query(account)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
+    func write(_ account: String, _ value: String) -> Bool {
+        tm_credential_write(account, value)
+    }
+
+    func delete(_ account: String) -> Bool {
+        tm_credential_write(account, nil)
+    }
+}
+
+// Only called after the user explicitly requests an import for an existing source.
+enum LegacyImport {
+    static func read(_ account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.tokentray.app",
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data else { return nil }
         return String(data: data, encoding: .utf8)
-    }
-
-    func write(_ account: String, _ value: String) -> Bool {
-        let data = Data(value.utf8)
-        let query = query(account)
-        let update = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = query
-            add[kSecValueData as String] = data
-            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
-        }
-        return status == errSecSuccess
-    }
-
-    func delete(_ account: String) -> Bool {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 

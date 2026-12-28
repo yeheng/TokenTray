@@ -3,12 +3,14 @@ import AppKit
 private struct Request: Decodable {
     let op: String
     let id, name, provider, target: String?
+    let token: String?
     let enabled: Bool?
     let value: Int?
     let standard, long: [String]?
+    let cookies: String?
 }
 
-// No credential values, session cookies, file paths or arbitrary URLs cross the bridge.
+// The panel receives status only. Saved tokens and cookies never return to JavaScript.
 private struct WebState: Encodable {
     let profiles: [Profile]
     let subscriptions: [String: Subscription]
@@ -16,7 +18,7 @@ private struct WebState: Encodable {
     let catalog: [Snapshot.Source]
     let sourceIDs, order: [String]
     let widgets: [Snapshot.Widget]
-    let saved, needsAuth, refreshable, pending: Set<String>
+    let saved, needsAuth, refreshable, pending, importable: Set<String>
     let pin: Tray.MenuPin?
     let detailID: String?
     let interval: Double
@@ -30,26 +32,6 @@ private struct WebState: Encodable {
 }
 
 extension Tray {
-    private func enterKey(_ source: Snapshot.Source) throws {
-        guard let window = NSApp.keyWindow, let label = source.secretLabel,
-              !source.fetching, !pendingKeys.contains(source.id) else { throw Snapshot.Failure.invalidReference }
-        let dialog = NSAlert()
-        dialog.messageText = source.label + " · " + label
-        dialog.informativeText = "密钥将存入 macOS 钥匙串，仅用于查询此来源。"
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        field.placeholderString = label
-        dialog.accessoryView = field
-        dialog.window.initialFirstResponder = field
-        dialog.addButton(withTitle: "保存并查询")
-        dialog.addButton(withTitle: "取消")
-        dialog.beginSheetModal(for: window) { result in
-            defer { field.stringValue = "" }
-            guard result == .alertFirstButtonReturn, !field.stringValue.isEmpty,
-                  self.sourceIDs.contains(source.id) else { return }
-            self.submitKey(source, draft: field.stringValue) { _ in }
-        }
-    }
-
     func webRequest(_ json: String) throws -> String {
         let input = try JSONDecoder().decode(Request.self, from: Data(json.utf8))
         let id = input.id ?? ""
@@ -63,7 +45,7 @@ extension Tray {
                 widgets: snapshot?.dashboard.widgets ?? [], saved: savedKeys.union(savedSessions),
                 needsAuth: Set(catalog.filter(needsCredential).map(\.id)),
                 refreshable: Set(addedSources.filter { canRefresh($0, force: true) }.map(\.id)),
-                pending: pendingKeys, pin: pin, detailID: detailID, interval: refreshInterval,
+                pending: pendingKeys, importable: importable, pin: pin, detailID: detailID, interval: refreshInterval,
                 threshold: alerts.threshold.rawValue, requestingAlerts: requestingAlerts,
                 problems: [problem, alertProblem, credentialProblem, priceWarning].compactMap { $0 },
                 customPrices: customPrices, usageRevision: usageRevision,
@@ -128,15 +110,22 @@ extension Tray {
             guard let source = catalog.first(where: { $0.id == id }) else { throw invalid }
             addSource(source)
             if id == "codex-rollout" { send("refresh_codex") }
-        case "drop", "forget", "connect", "fetch", "console":
+        case "acceptSession":
+            guard let cookies = input.cookies, acceptSession(source: id, cookies: cookies) else {
+                throw Snapshot.Failure.command("登录会话无效，请重新登录")
+            }
+        case "drop", "forget", "saveToken", "importLegacy", "fetch", "console":
             guard let source = addedSources.first(where: { $0.id == id }) else { throw invalid }
             switch input.op {
             case "drop": removeSource(id)
             case "forget":
                 if source.loginUrl != nil { removeSession(id) }
                 else if source.secretLabel != nil { removeSecret(id) }
-            case "connect":
-                if source.loginUrl != nil { login(source) {} } else { try enterKey(source) }
+            case "importLegacy": try importLegacy(source)
+            case "saveToken":
+                guard source.secretLabel != nil, !source.fetching, !pendingKeys.contains(id),
+                      let token = input.token, !token.isEmpty else { throw invalid }
+                submitKey(source, draft: token) { _ in }
             case "fetch":
                 if id == "codex-rollout" { send("refresh_codex") } else { refreshSavedSource(source) }
             default:

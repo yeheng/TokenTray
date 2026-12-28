@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { act, busy, local, providers, type State } from './bridge'
+defineEmits<{ connect: [id: string] }>()
 const props = defineProps<{ s: State }>()
 const choice = ref('codex')
 const name = ref('')
@@ -32,7 +33,7 @@ async function add() {
 }
 const dialog = ref<HTMLDialogElement>()
 const pending = ref({ op: '', id: '', message: '' })
-function remove(op: string, id: string, message: string) {
+function confirmAction(op: string, id: string, message: string) {
   pending.value = { op, id, message }
   dialog.value?.showModal()
 }
@@ -64,7 +65,7 @@ function remove(op: string, id: string, message: string) {
           ? '读取本机 Codex 日志中的额度，无法区分登录账号。'
           : source.loginUrl
             ? '添加后在独立窗口登录，仅保存该平台声明的 Cookie。'
-            : '添加后通过 macOS 安全输入框设置密钥。'
+            : '添加后设置 API Token，凭据仅在本机加密保存。'
     }}</small>
   </form>
   <h2 class="section">订阅账号</h2>
@@ -103,7 +104,7 @@ function remove(op: string, id: string, message: string) {
         <button
           class="danger"
           :disabled="busy(p.id)"
-          @click="remove('remove', p.id, '移除 ' + p.name + ' 并退出其独立登录？')"
+          @click="confirmAction('remove', p.id, '移除 ' + p.name + ' 并退出其独立登录？')"
         >
           移除
         </button>
@@ -122,7 +123,7 @@ function remove(op: string, id: string, message: string) {
             : s.needsAuth.includes(a.id)
               ? '请重新授权'
               : s.saved.includes(a.id)
-                ? '凭据已存入钥匙串'
+                ? '已在本机加密保存'
                 : '等待授权'
         }}</small>
       </div>
@@ -130,7 +131,7 @@ function remove(op: string, id: string, message: string) {
         <button
           class="push"
           :disabled="a.fetching || s.pending.includes(a.id)"
-          @click="act('connect', { id: a.id })"
+          @click="$emit('connect', a.id)"
         >
           {{
             a.loginUrl
@@ -142,11 +143,16 @@ function remove(op: string, id: string, message: string) {
                 : '设置密钥'
           }}
         </button>
-        <button v-if="s.saved.includes(a.id)" @click="remove('forget', a.id, '清除此来源的本机凭据？')">
+        <button
+          v-if="s.importable.includes(a.id)"
+          :disabled="a.fetching"
+          @click="confirmAction('importLegacy', a.id, '从旧版钥匙串导入此来源并查询？原条目会保留。')"
+        >导入旧凭据</button>
+        <button v-if="s.saved.includes(a.id)" @click="confirmAction('forget', a.id, '清除此来源的本机凭据？')">
           清除凭据
         </button>
       </template>
-      <button class="danger" @click="remove('drop', a.id, '移除 ' + a.label + ' 并清除对应的本机凭据？')">
+      <button class="danger" @click="confirmAction('drop', a.id, '移除 ' + a.label + ' 并清除对应的本机凭据？')">
         移除
       </button>
     </div>
@@ -156,7 +162,7 @@ function remove(op: string, id: string, message: string) {
     <h2 id="confirm">{{ pending.message }}</h2>
     <form method="dialog" class="row">
       <button autofocus class="push">取消</button>
-      <button class="danger" @click="act(pending.op, { id: pending.id })">确认</button>
+      <button :class="pending.op === 'importLegacy' ? 'primary' : 'danger'" @click="act(pending.op, { id: pending.id })">确认</button>
     </form>
   </dialog>
 </template>
