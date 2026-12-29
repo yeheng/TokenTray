@@ -132,6 +132,7 @@ export const time = (ms?: number) => (ms ? new Date(ms).toLocaleTimeString('zh-C
 export const busy = (id: string) =>
   ['login', 'refresh', 'logout'].includes(state.value?.subscriptions[id]?.status ?? '')
 export const local = 'codex-rollout'
+export const allTools = '*'
 
 async function request(input: object) {
   const result = JSON.parse(await invoke<string>('action', { input }))

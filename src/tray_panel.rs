@@ -61,9 +61,7 @@ impl Panel {
         match self.page {
             Page::Usage => self.anchor.frame(1060., 640.),
             Page::Prices => self.anchor.frame(860., 620.),
-            _ => self
-                .anchor
-                .frame(340., f64::from(self.height.clamp(180, 420))),
+            _ => self.anchor.frame(380., f64::from(self.height.max(180))),
         }
     }
 }
@@ -174,14 +172,14 @@ fn open(
         panel.generation += 1;
         if existing.is_none() {
             panel.page = Page::Overview;
-            panel.height = 420;
+            panel.height = 520;
         }
         panel.generation
     };
     if let Some(window) = existing {
         return place(&window);
     }
-    let (pos, size) = anchor.frame(340., 420.);
+    let (pos, size) = anchor.frame(380., 520.);
     let window = WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
         .title("TokenTray")
         .decorations(false)
@@ -256,5 +254,14 @@ mod tests {
         };
         let (p, s) = edge.frame(1060., 640.);
         assert_eq!((p.x, s.width), (-1200., 700.));
+        let mut panel = PANEL.lock().unwrap();
+        panel.anchor = anchor;
+        panel.page = Page::Overview;
+        panel.height = 900;
+        let (_, s) = panel.frame();
+        assert_eq!((s.width, s.height), (380., 588.));
+        panel.height = 554;
+        let (_, s) = panel.frame();
+        assert_eq!(s.height, 554.);
     }
 }

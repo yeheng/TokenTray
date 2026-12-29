@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
-import { tool, period, model, stamp, state, type Report, type Model } from './bridge'
-import { labels, compact, money, percent, hit } from './usage'
+import { tool, period, model, stamp, state, allTools, type Report, type Model } from './bridge'
+import { labels, compact, money, percent, hit, combineWindows } from './usage'
 const Charts = defineAsyncComponent(() => import('./Charts.vue'))
 const props = defineProps<{ data: Report; active: boolean }>()
 defineEmits<{ prices: [model: string] }>()
@@ -19,10 +19,37 @@ const tabs = ['总览', '柱状图', '折线图', '饼图', '模型明细']
 const tab = ref('总览')
 
 const agent = computed(() => props.data.agent_usage.find((a) => a.source === tool.value))
-const range = computed(() =>
-  [...(agent.value?.windows ?? []), ...(agent.value?.calendar_windows ?? [])].find(
+const range = computed(() => {
+  if (tool.value === allTools) {
+    const windows = props.data.agent_usage
+      .flatMap((a) => [...(a.windows ?? []), ...(a.calendar_windows ?? [])])
+      .filter((w) => String(w.hours ?? w.period) === period.value)
+    return windows.length ? combineWindows(windows) : undefined
+  }
+  return [...(agent.value?.windows ?? []), ...(agent.value?.calendar_windows ?? [])].find(
     (w) => String(w.hours ?? w.period) === period.value,
-  ),
+  )
+})
+const pricing = computed(
+  () => agent.value?.pricing_as_of ?? props.data.agent_usage.find((a) => a.pricing_as_of)?.pricing_as_of,
+)
+const skipped = computed(() =>
+  tool.value !== allTools
+    ? ''
+    : props.data.agent_usage
+        .filter((a) => a.error && a.error !== 'no_data')
+        .map(
+          (a) =>
+            a.label +
+            '（' +
+            (a.error === 'read_error'
+              ? '无法读取本机记录'
+              : a.error === 'schema_changed'
+                ? '日志格式无法识别'
+                : '读取失败') +
+            '）',
+        )
+        .join('、'),
 )
 const selected = computed(() => range.value?.models.find((m) => m.name === model.value))
 watch(tool, () => (model.value = ''))
@@ -67,6 +94,7 @@ function basis(m: Model) {
   <div class="filters row wrap">
     <label
       >工具<select v-model="tool">
+        <option :value="allTools">全部工具</option>
         <option v-for="a in data.agent_usage" :key="a.source" :value="a.source">{{ a.label }}</option>
       </select></label
     >
@@ -107,6 +135,7 @@ function basis(m: Model) {
           : '切换工具或时段，或在使用工具后重新扫描。'
       }}
     </p>
+    <p v-if="skipped">未计入：{{ skipped }}</p>
   </div>
   <template v-else>
     <div class="metrics" :class="{ eight: metrics.length === 7 }">
@@ -191,13 +220,14 @@ function basis(m: Model) {
       </article>
     </div>
     <p class="warning" v-if="partial">仅汇总已计价的模型，缺少单价的模型仅统计 Token。</p>
+    <p class="warning" v-if="skipped">未计入：{{ skipped }}</p>
     <div class="row wrap footnote">
       <small
         >本机日志 · 可能包含多个账号<span v-if="trend.first"
           >　{{ stamp(trend.first) }} — {{ stamp(trend.last) }}</span
         ></small
       >
-      <small class="push">内置价格 {{ agent?.pricing_as_of }} · 估算仅供参考</small>
+      <small class="push">内置价格 {{ pricing }} · 估算仅供参考</small>
     </div>
   </template>
 </template>

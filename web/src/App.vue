@@ -2,7 +2,7 @@
 import { computed, ref, watch, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { state, report, error, act, update, loadUsage, time, tool, preferredModel } from './bridge'
+import { state, report, error, act, update, loadUsage, time, tool, preferredModel, allTools } from './bridge'
 import Icon from './Icon.vue'
 import Overview from './Overview.vue'
 import Accounts from './Accounts.vue'
@@ -24,7 +24,13 @@ const visible = ref(!document.hidden)
 const showing = computed(() => active.value && visible.value)
 const intervals: Record<number, string> = { 0: '关闭', 10: '10 秒', 30: '30 秒', 60: '1 分钟', 300: '5 分钟' }
 const agent = computed(() => report.value?.agent_usage.find((a) => a.source === tool.value))
-const updated = computed(() => (page.value === 'usage' ? agent.value?.fetched_at : state.value?.updated))
+const updated = computed(() =>
+  page.value === 'usage'
+    ? tool.value === allTools
+      ? report.value?.agent_usage.reduce((n, a) => Math.max(n, a.fetched_at ?? 0), 0) || undefined
+      : agent.value?.fetched_at
+    : state.value?.updated,
+)
 const scanning = computed(() => page.value === 'usage' && state.value?.scanning)
 const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
@@ -50,7 +56,7 @@ function saveToken() {
 }
 watch(showing, shown => { if (!shown) clearToken() })
 function refresh() {
-  if (page.value === 'usage') act('scan', { id: tool.value || undefined })
+  if (page.value === 'usage') act('scan', { id: tool.value && tool.value !== allTools ? tool.value : undefined })
   else if (page.value === 'overview') act('refresh')
 }
 function prices(model: string) {

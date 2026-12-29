@@ -1,6 +1,55 @@
 import assert from 'node:assert/strict'
 import { readFileSync, mkdirSync } from 'node:fs'
 import { webkit } from 'playwright'
+import { combineWindows } from './src/usage.ts'
+
+const makeTrend = (parts, extra = {}) => ({ parts, records: 1, ...extra })
+const first = {
+  hours: 720,
+  total: 100,
+  estimated_usd: '1',
+  partial: true,
+  models: [
+    {
+      name: 'm1',
+      tokens: 60,
+      basis: 'rates',
+      estimated_usd: '1',
+      trend: makeTrend([[10, 20, 30, 0]], { costs: ['1'], write_usd: '0.25', sessions: 2, first: 10, last: 20 }),
+    },
+    { name: 'unknown', tokens: 40, basis: 'unpriced', trend: makeTrend([[0, 0, 40, 0]], { sessions: 1, first: 5, last: 30 }) },
+  ],
+  trend: makeTrend([[10, 20, 70, 0]], { costs: ['1'], write_usd: '0.25', sessions: 3, first: 5, last: 30 }),
+}
+const second = {
+  hours: 720,
+  total: 50,
+  estimated_usd: '0.5',
+  models: [
+    { name: 'm1', tokens: 50, basis: 'log', estimated_usd: '0.5', trend: makeTrend([[0, 50, 0, 0]], { costs: ['0.5'], subagent: 8, first: 15, last: 40 }) },
+  ],
+  trend: makeTrend([[0, 50, 0, 0]], { costs: ['0.5'], subagent: 8, sessions: 4, first: 15, last: 40 }),
+}
+const empty = { hours: 720, total: 0, models: [], partial: false, trend: makeTrend([[0, 0, 0, 0]]) }
+const merged = combineWindows([first, empty, second])
+assert.equal(merged.total, 150)
+assert.equal(merged.estimated_usd, '1.5')
+assert.equal(merged.partial, true)
+assert.deepEqual(merged.models.map((m) => m.name), ['m1', 'unknown'])
+assert.deepEqual([merged.models[0].tokens, merged.models[0].basis, merged.models[0].estimated_usd], [110, 'mixed', '1.5'])
+assert.deepEqual(merged.models[0].trend.parts, [[10, 70, 30, 0]])
+assert.deepEqual(merged.models[0].trend.costs, ['1.5'])
+assert.equal(merged.models[0].trend.write_usd, undefined)
+assert.equal(merged.models[1].estimated_usd, undefined)
+assert.equal(merged.models[1].trend.costs, undefined)
+assert.deepEqual(merged.trend.parts, [[10, 70, 70, 0]])
+assert.deepEqual(merged.trend.costs, ['1.5'])
+assert.equal(merged.trend.write_usd, undefined)
+assert.deepEqual(
+  [merged.trend.sessions, merged.trend.subagent, merged.trend.first, merged.trend.last],
+  [7, 8, 5, 40],
+)
+assert.equal(combineWindows([empty]), empty)
 
 const sample = JSON.parse(readFileSync('../fixtures/snapshot.json'))
 const now = Date.now()
@@ -55,6 +104,46 @@ const report = {
       fetched_at: now,
     },
     { label: 'Codex', source: 'codex-rollout', windows: [], error: 'no_data' },
+    { label: 'ZCode', source: 'zcode', windows: [], error: 'read_error' },
+    {
+      label: 'Grok Build',
+      source: 'grok-build',
+      pricing_as_of: '2026-12-25',
+      windows: [
+        {
+          hours: 720,
+          total: 100,
+          estimated_usd: '0.5',
+          models: [
+            {
+              name: 'grok-1',
+              tokens: 100,
+              estimated_usd: '0.5',
+              basis: 'rates',
+              trend: {
+                parts: Array.from({ length: 30 }, (_, i) => (i === 29 ? [10, 50, 20, 20] : [0, 0, 0, 0])),
+                costs: Array.from({ length: 30 }, (_, i) => (i === 29 ? '0.5' : '0')),
+                records: 3,
+                sessions: 1,
+                write_usd: '0.25',
+                first: now - 86400000,
+                last: now,
+              },
+            },
+          ],
+          trend: {
+            parts: Array.from({ length: 30 }, (_, i) => (i === 29 ? [10, 50, 20, 20] : [0, 0, 0, 0])),
+            costs: Array.from({ length: 30 }, (_, i) => (i === 29 ? '0.5' : '0')),
+            records: 3,
+            sessions: 1,
+            write_usd: '0.25',
+            first: now - 86400000,
+            last: now,
+          },
+        },
+      ],
+      fetched_at: now,
+    },
   ],
 }
 const catalog = sample.accounts
@@ -93,7 +182,7 @@ const state = {
 const browser = await webkit.launch()
 try {
   const page = await browser.newPage({
-    viewport: { width: 340, height: 420 },
+    viewport: { width: 380, height: 560 },
     colorScheme: 'dark',
     locale: 'zh-CN',
   })
@@ -197,7 +286,7 @@ try {
   await shot('prices')
   await click('账号管理')
   await page.waitForFunction(() => window.layout.page === 'accounts')
-  await page.setViewportSize({ width: 340, height: 420 })
+  await page.setViewportSize({ width: 380, height: 560 })
   await click('导入旧凭据')
   await click('取消')
   assert.notEqual(await page.evaluate(() => window.command?.op), 'importLegacy')
@@ -234,6 +323,24 @@ try {
   await click('用量分析')
   await page.locator('select').first().selectOption('codex-rollout')
   await page.getByText('此时段没有用量记录').waitFor()
+  await page.locator('select').first().selectOption('*')
+  await page.locator('.metrics .panel', { hasText: '回复轮次' }).getByText('1.03K', { exact: true }).waitFor()
+  assert.equal(
+    await page.locator('.card strong.big').first().getAttribute('title'),
+    (windowData.total + 100).toLocaleString(),
+  )
+  await page.getByText('未计入：ZCode（无法读取本机记录）').waitFor()
+  await click('模型明细')
+  await page.getByRole('cell', { name: 'grok-1' }).waitFor()
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.setViewportSize({ width: 1060, height: 640 })
+  await click('总览')
+  await shot('usage-all')
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.setViewportSize({ width: 760, height: 600 })
+  await page.evaluate(() => window.events.hidden())
+  await page.evaluate(() => window.events.shown())
+  await shot('small-all')
   assert.deepEqual(errors, [])
   console.log('WebKit navigation, charts, filters, lifecycle, prices and settings passed')
 } finally {

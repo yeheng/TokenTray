@@ -553,20 +553,22 @@ summary {
 
 nav .short { display: none }
 @media (max-width: 720px) {
-  header { height: 46px; padding: 0 8px }
+  header { height: 44px; padding: 0 8px }
   nav { width: 100%; gap: 2px }
-  nav button { flex: 1; padding: 6px 0; gap: 4px }
+  nav button { flex: 1; padding: 5px 0; gap: 4px }
   nav .short { display: inline }
   .brand, nav .full, nav svg, .heading h1, .heading:has(h1:only-child) { display: none }
-  .content { padding: 12px }
-  .heading { justify-content: space-between; gap: 5px; margin-bottom: 10px }
+  .content { padding: 10px 10px 8px }
+  .content small { line-height: 1.45 }
+  .heading { justify-content: space-between; gap: 5px; margin-bottom: 8px }
   .heading small { font-size: 11px }
-  .heading button, .card button, .list button { padding: 5px 8px; min-height: 28px; font-size: 12px }
-  .card, .list > .row { padding: 12px }
+  .heading button, .card button, .list button { padding: 4px 7px; min-height: 26px; font-size: 12px }
+  .card, .list > .row { padding: 10px 12px }
   .row { gap: 6px }
-  .stack, .meters { gap: 10px }
-  .meters > div { margin-top: 10px }
+  .stack, .meters { gap: 8px }
+  .meters > div { margin-top: 8px }
   .meters strong { font-size: 16px }
+  .meter { height: 10px; margin: 6px 0 }
   .stack .card > .row:first-child > small { display: none }
   .stack .card > .row:first-child > button:last-child { margin-left: auto }
   .stack .card .grip { font-size: 19px; padding: 0 }
